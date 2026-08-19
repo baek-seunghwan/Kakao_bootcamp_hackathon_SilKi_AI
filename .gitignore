@@ -14,5 +14,6 @@ build/
 coverage.xml
 .coverage
 htmlcov/
+data/clova_transcripts.jsonl
 silki_ai/generated/nest_pb2.py
 silki_ai/generated/nest_pb2_grpc.py
