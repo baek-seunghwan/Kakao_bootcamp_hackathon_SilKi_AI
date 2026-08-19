@@ -1,66 +1,53 @@
-# Team handoff
+# 팀 인수인계
 
-## Full-stack
+## 풀스택
 
-- Capture and resample microphone audio to the documented PCM format.
-- Obtain a short-lived AI access token from Spring, then connect directly to
-  `/ai/ws`; Spring does not proxy audio.
-- Treat AI results as candidates only. Revalidate price, stock, and availability
-  against Spring before updating the cart.
-- Send the latest complete cart context after confirmation and reject stale
-  `basedOnCartVersion` results.
-- Call the internal reindex endpoint after menu commits and retry failures without
-  rolling back the menu transaction.
-- Treat `menuIds` as trigger metadata in P1: AI refreshes the full current store
-  snapshot, so callback delivery may be retried without partial-revision loss.
+- 마이크 오디오를 문서화된 PCM 형식으로 캡처하고 리샘플링합니다.
+- Spring에서 짧은 수명의 AI 액세스 토큰을 받은 후 `/ai/ws`에 직접 연결합니다. Spring은 오디오를 프록시하지 않습니다.
+- AI 결과는 후보로만 취급합니다. 장바구니를 업데이트하기 전 가격, 재고, 판매 가능 여부를 Spring에서 다시 검증합니다.
+- 확인 후 최신 전체 장바구니 컨텍스트를 보내고, 오래된 `basedOnCartVersion` 결과는 거부합니다.
+- 메뉴 커밋 후 내부 재색인 엔드포인트를 호출하고 메뉴 트랜잭션을 롤백하지 않은 채 실패를 재시도합니다.
+- P1에서 `menuIds`는 트리거 메타데이터로 취급합니다. AI가 현재 매장의 전체 스냅샷을 새로고침하므로 부분 리비전 유실 없이 콜백 전달을 재시도할 수 있습니다.
 
-## Cloud
+## 클라우드
 
-- Route WSS `/ai/ws` to FastAPI and preserve WebSocket Upgrade headers.
-- Restrict `/ai/internal/*` to Spring-to-AI network traffic.
-- Enable pgvector. Grant AI read-only access to Spring's menu table and read/write
-  access to AI embedding/revision tables.
-- Allow egress to CLOVA Speech on TCP 50051 and Gemini over HTTPS.
-- Either bake `jhgan/ko-sroberta-multitask` into the image, or allow Hugging Face
-  download egress and attach a persistent model cache. Set
-  `SILKI_AI_EMBEDDING_PRELOAD=true` in production so readiness is not followed by
-  a slow first-request model download.
-- Inject CLOVA, Gemini, internal API, database, and JWT verification secrets from
-  the platform secret manager.
-- Set the proxy idle timeout beyond the maximum voice session and monitor active
-  sockets, stage latency, provider failures, and degraded fallbacks.
+- WSS `/ai/ws`를 FastAPI로 라우팅하고 WebSocket Upgrade 헤더를 보존합니다.
+- `/ai/internal/*`을 Spring-AI 간 네트워크 트래픽으로 제한합니다.
+- pgvector를 활성화합니다. AI에는 Spring 메뉴 테이블의 읽기 전용 권한과 AI 임베딩/리비전 테이블의 읽기/쓰기 권한을 부여합니다.
+- TCP 50051의 CLOVA Speech 및 HTTPS의 Gemini로 나가는 통신을 허용합니다.
+- `jhgan/ko-sroberta-multitask`를 이미지에 포함하거나 Hugging Face 다운로드 이그레스를 허용하고 영구 모델 캐시를 연결합니다. 준비 상태 확인 뒤 느린 첫 요청 모델 다운로드가 발생하지 않도록 프로덕션에서 `SILKI_AI_EMBEDDING_PRELOAD=true`를 설정합니다.
+- 플랫폼 시크릿 매니저에서 CLOVA, Gemini, 내부 API, 데이터베이스, JWT 검증 시크릿을 주입합니다.
+- 프록시 유휴 타임아웃을 최대 음성 세션보다 길게 설정하고, 활성 소켓·단계별 지연 시간·제공자 장애·저하 폴백을 모니터링합니다.
 
-Raw audio is processed in memory and is not persisted.
+원시 오디오는 메모리에서 처리하며 저장하지 않습니다.
 
-## API contract decisions to freeze before integration
+## 연동 전 확정할 API 계약 결정
 
-- JWT algorithm, public-key delivery/rotation, optional issuer, and token TTL
-- camelCase JSON schemas in `docs/api-contract.md`
-- PCM little-endian framing and the FE AudioWorklet/resampling implementation
-- integer `basedOnCartVersion` increment rules in Spring
-- authoritative menu relation/column mapping and monotonic `sourceRevision`
-- candidate fields: `menuId`, `name`, `description`, `score`,
-  `matchedAttributes`
-- shared error handling, retry behavior, and stale-cart UX
-- reconnect behavior: always request a new token/session and resend the latest
-  complete cart context
+- JWT 알고리즘, 공개 키 전달/교체 방식, 선택적 발급자, 토큰 TTL
+- `docs/api-contract.md`의 camelCase JSON 스키마
+- PCM 리틀 엔디언 프레이밍과 FE AudioWorklet/리샘플링 구현
+- Spring에서 정수 `basedOnCartVersion`을 증가시키는 규칙
+- 권한 있는 메뉴 관계/열 매핑과 단조 증가하는 `sourceRevision`
+- 후보 필드: `menuId`, `name`, `description`, `score`, `matchedAttributes`
+- 공통 오류 처리, 재시도 동작, 오래된 장바구니 UX
+- 재연결 동작: 항상 새 토큰/세션을 요청하고 최신 전체 장바구니 컨텍스트를 다시 전송
 
 ## P1 (MVP)
 
-- direct FE-to-FastAPI WSS and CLOVA Speech gRPC streaming
-- Spring-signed short-lived AI access-token verification
-- `sessionId`/`turnId` correlation and application-owned Turn Manager
-- 1.5-second normal silence and 2.5-second incomplete-utterance threshold
-- Gemini structured query refinement with deterministic degraded fallback
-- store-isolated PostgreSQL/pgvector top-three candidates
-- revision-safe Spring-triggered reindexing
-- candidate confirmation and authoritative cart/menu revalidation in Spring
+- 직접 연결하는 FE-FastAPI WSS 및 CLOVA Speech gRPC 스트리밍
+- Spring 서명 짧은 수명 AI 액세스 토큰 검증
+- `sessionId`/`turnId` 상관관계 및 애플리케이션 소유 Turn Manager
+- 일반 무음 1.5초 및 불완전한 발화에 대한 2.5초 임곗값
+- 결정론적 저하 폴백이 포함된 Gemini 구조화 쿼리 정제
+- 매장 격리 PostgreSQL/pgvector 상위 3개 후보
+- 리비전 안전 Spring 트리거 재색인
+- Spring에서 후보 확인 및 권한 있는 장바구니/메뉴 재검증
 
-## P2 (later)
+## P2 (추후)
 
-- Redis one-time `jti` consumption and token replay prevention
-- menu-level payload upsert/delete synchronization if DB reads are unsuitable
-- personalized VAD and richer sentence-completion logic
-- automated threshold/attribute-weight tuning and expanded evaluation datasets
-- shared session metadata for horizontal scaling and detailed dashboards
-- physical deletion of any deprecated MySQL/Qdrant/order API remnants
+- Redis 일회성 `jti` 소진 및 토큰 재사용 방지
+- DB 읽기가 적합하지 않을 경우 메뉴 수준 페이로드 업서트/삭제 동기화
+- 개인화된 VAD 및 더 정교한 문장 완성 로직
+- 자동화된 임곗값/속성 가중치 조정 및 확장된 평가 데이터 세트
+- 수평 확장을 위한 공유 세션 메타데이터와 상세 대시보드
+- 폐기된 MySQL/Qdrant/주문 API 잔여 코드의 물리적 삭제

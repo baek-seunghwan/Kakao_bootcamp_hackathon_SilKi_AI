@@ -1,77 +1,70 @@
 # Silki AI
 
-Silki AI is an independently implemented FastAPI service for real-time Korean
-speech transcription and semantic menu recommendation.
+Silki AI는 실시간 한국어 음성 전사와 시맨틱 메뉴 추천을 제공하는 독립 구현 FastAPI 서비스입니다.
 
 ```text
 React ── WSS /ai/ws ──> FastAPI ── gRPC ──> CLOVA Speech
                               │
-                              ├──> Gemini query refinement
-                              └──> Sentence embedding ──> PostgreSQL + pgvector
+                              ├──> Gemini 쿼리 정제
+                              └──> 문장 임베딩 ──> PostgreSQL + pgvector
 ```
 
-Spring Boot remains the source of truth for menus, carts, prices, availability,
-and orders. This service returns candidates only; it never confirms an order or
-mutates a cart.
+메뉴, 장바구니, 가격, 판매 가능 여부 및 주문에 관한 단일 진실 공급원은 계속 Spring Boot입니다.
+이 서비스는 후보만 반환하며, 주문을 확정하거나 장바구니를 변경하지 않습니다.
 
-## P1 behavior
+## P1 동작
 
-- Raw PCM streaming: 16 kHz, mono, signed 16-bit little-endian.
-- Application-owned turn lifecycle with 1.5 s silence and a maximum 2.5 s wait
-  for an incomplete Korean utterance.
-- Separate `sessionId` and `turnId` on every asynchronous event.
-- Gemini `gemini-3.5-flash-lite` only refines final STT into `search_query` and
-  menu attributes. Invalid, slow, or failed responses fall back to deterministic
-  extraction and set `degraded=true`.
-- Store-isolated pgvector search over menu name, description, category, and tags.
-- Spring-triggered, revision-safe reindexing from the authoritative menu table.
-- Short-lived Spring-signed access tokens with audience `ai-ws`.
+- 원시 PCM 스트리밍: 16 kHz, 모노, 부호 있는 16비트 리틀 엔디언.
+- 1.5초의 무음 구간과 불완전한 한국어 발화에 대한 최대 2.5초 대기 시간을 사용하는 애플리케이션 소유 턴 수명 주기.
+- 모든 비동기 이벤트에서 `sessionId`와 `turnId`를 분리해 사용.
+- Gemini `gemini-3.5-flash-lite`는 최종 STT를 `search_query`와 메뉴 속성으로만 정제합니다. 응답이 유효하지 않거나 느리거나 실패하면 결정론적 추출로 대체하고 `degraded=true`를 설정합니다.
+- 메뉴 이름, 설명, 카테고리, 태그를 대상으로 하는 매장 격리 pgvector 검색.
+- 권한 있는 메뉴 테이블에서 Spring이 트리거하는 리비전 안전 재색인.
+- `ai-ws` 대상을 갖는 짧은 수명의 Spring 서명 액세스 토큰.
 
-Redis-backed one-time `jti` consumption is intentionally left for P2.
+Redis 기반 일회성 `jti` 소진은 의도적으로 P2에 남겨 두었습니다.
 
-## Repository layout
+## 저장소 구성
 
 ```text
-silki_ai/                 FastAPI application and runtime composition
-  websocket_api.py        WSS session orchestration and event contracts
-  clova.py                CLOVA Speech gRPC provider adapter
-  turn_manager.py         application-owned utterance finalization
-  nlp.py                  STT-to-search intent normalization and fallback
-  recommendation.py       embedding and candidate retrieval orchestration
-  pgvector_store.py       store-isolated pgvector search
-  reindex.py              Spring-triggered menu embedding synchronization
-prompts/                  Gemini query-refinement prompt
-evals/                    deterministic evaluation data and runner
-experiments/              non-production experiment workspace
-proto/                    official CLOVA protocol setup instructions
-tests/                    offline unit and contract tests
+silki_ai/                 FastAPI 애플리케이션 및 런타임 구성
+  websocket_api.py        WSS 세션 오케스트레이션 및 이벤트 계약
+  clova.py                CLOVA Speech gRPC 제공자 어댑터
+  turn_manager.py         애플리케이션 소유 발화 확정 처리
+  nlp.py                  STT-검색 의도 정규화 및 폴백
+  recommendation.py       임베딩 및 후보 검색 오케스트레이션
+  pgvector_store.py       매장 격리 pgvector 검색
+  reindex.py              Spring 트리거 메뉴 임베딩 동기화
+prompts/                  Gemini 쿼리 정제 프롬프트
+evals/                    결정론적 평가 데이터 및 실행기
+experiments/              비프로덕션 실험 작업 공간
+proto/                    공식 CLOVA 프로토콜 설정 안내
+tests/                    오프라인 단위 및 계약 테스트
 ```
 
-“Intent” in this repository means search-query and menu-attribute extraction.
-It does not mean selecting a menu, changing a cart, or confirming an order.
+이 저장소에서 “의도(Intent)”는 검색 쿼리와 메뉴 속성 추출을 뜻합니다.
+메뉴 선택, 장바구니 변경 또는 주문 확정을 뜻하지 않습니다.
 
-## Required configuration
+## 필수 설정
 
-Keep real values in a local `.env` or the deployment Secret Manager; never put
-them in source control.
+실제 값은 로컬 `.env` 또는 배포용 Secret Manager에 보관하고, 소스 제어에 포함하지 마세요.
 
-| Value | Environment variable | Provider/owner |
+| 값 | 환경 변수 | 제공자/담당자 |
 | --- | --- | --- |
-| CLOVA streaming Secret Key | `SILKI_AI_CLOVA_SECRET_KEY` | Naver Cloud CLOVA Speech Basic long-sentence domain |
-| CLOVA gRPC target | `SILKI_AI_CLOVA_GRPC_TARGET` | Fixed default: `clovaspeech-gw.ncloud.com:50051` |
-| Gemini API key | `SILKI_AI_GEMINI_API_KEY` | Google AI Studio / Gemini API |
-| Spring JWT verification public key | `SILKI_AI_JWT_PUBLIC_KEY` | Full-stack/Spring team |
-| Spring-to-AI shared secret | `SILKI_AI_INTERNAL_API_KEY` | Generate and share through Secret Manager |
-| PostgreSQL connection URL | `SILKI_AI_DATABASE_URL` | Cloud/database team |
+| CLOVA 스트리밍 Secret Key | `SILKI_AI_CLOVA_SECRET_KEY` | Naver Cloud CLOVA Speech Basic 장문 인식 도메인 |
+| CLOVA gRPC 대상 | `SILKI_AI_CLOVA_GRPC_TARGET` | 고정 기본값: `clovaspeech-gw.ncloud.com:50051` |
+| Gemini API 키 | `SILKI_AI_GEMINI_API_KEY` | Google AI Studio / Gemini API |
+| Spring JWT 검증 공개 키 | `SILKI_AI_JWT_PUBLIC_KEY` | 풀스택/Spring 팀 |
+| Spring-AI 간 공유 시크릿 | `SILKI_AI_INTERNAL_API_KEY` | Secret Manager로 생성 및 공유 |
+| PostgreSQL 연결 URL | `SILKI_AI_DATABASE_URL` | 클라우드/데이터베이스 팀 |
 
-CLOVA streaming does not require a CSR Client ID or a long-sentence Invoke URL.
-The Spring signing private key must remain in Spring; AI receives only its public
-verification key. The public embedding model does not require a Hugging Face token.
+CLOVA 스트리밍에는 CSR Client ID나 장문 인식 Invoke URL이 필요하지 않습니다.
+Spring 서명 개인 키는 Spring에만 남아 있어야 하며, AI에는 공개 검증 키만 전달됩니다.
+공개 임베딩 모델에는 Hugging Face 토큰이 필요하지 않습니다.
 
-## Local setup
+## 로컬 설정
 
-Requirements: Python 3.11+, Docker, a CLOVA Speech Basic long-sentence domain,
-and a Gemini API key.
+요구 사항: Python 3.11 이상, Docker, CLOVA Speech Basic 장문 인식 도메인, Gemini API 키.
 
 ```bash
 cp .env.example .env
@@ -81,53 +74,42 @@ source .venv/bin/activate
 pip install -e '.[dev]'
 ```
 
-Copy Naver Cloud's current official `nest.proto` from its streaming API guide,
-place it at `proto/nest.proto`, and generate the client:
+Naver Cloud 스트리밍 API 가이드에서 현재 공식 `nest.proto`를 복사해 `proto/nest.proto`에 배치한 뒤 클라이언트를 생성하세요.
 
 ```bash
 python scripts/generate_clova_proto.py
 ```
 
-The Docker build intentionally requires `proto/nest.proto` and generates the
-Python stubs inside the image. A fresh clone therefore fails fast at build time
-until the official protocol file is supplied, instead of producing an image
-whose WebSocket fails only at runtime.
+Docker 빌드는 의도적으로 `proto/nest.proto`를 요구하며 이미지 내부에서 Python 스텁을 생성합니다.
+따라서 새 클론은 공식 프로토콜 파일이 제공되기 전에는 빌드 시점에 즉시 실패합니다. 이는 런타임에서만 WebSocket이 실패하는 이미지를 만드는 일을 방지합니다.
 
-The embedding model is public and needs no API key. For production, either bake
-its cache into the image or permit Hugging Face download egress/cache and set
-`SILKI_AI_EMBEDDING_PRELOAD=true`.
+임베딩 모델은 공개되어 있어 API 키가 필요하지 않습니다. 프로덕션에서는 캐시를 이미지에 포함하거나 Hugging Face 다운로드 이그레스/캐시를 허용하고 `SILKI_AI_EMBEDDING_PRELOAD=true`를 설정하세요.
 
-Run the API:
+API 실행:
 
 ```bash
 uvicorn silki_ai.app:app --reload
 ```
 
-Health endpoints are available at `/health/live` and `/health/ready`. The public
-WebSocket path is `/ai/ws`; infrastructure should route this path to FastAPI with
-WebSocket upgrade enabled.
+상태 확인 엔드포인트는 `/health/live`, `/health/ready`입니다. 공개 WebSocket 경로는 `/ai/ws`이며, 인프라는 WebSocket 업그레이드를 활성화해 이 경로를 FastAPI로 라우팅해야 합니다.
 
-Readiness requires the PostgreSQL source/AI tables, JWT public key, CLOVA Secret
-Key, generated CLOVA protocol stubs, and the internal reindex credential. A
-missing Gemini key does not make the service unready because the deterministic
-`degraded=true` path is an intentional availability fallback.
+준비 상태 확인에는 PostgreSQL 소스/AI 테이블, JWT 공개 키, CLOVA Secret Key, 생성된 CLOVA 프로토콜 스텁 및 내부 재색인 자격 증명이 필요합니다.
+Gemini 키가 없어도 서비스는 준비되지 않은 상태가 되지 않습니다. 결정론적 `degraded=true` 경로는 의도된 가용성 폴백이기 때문입니다.
 
-## Integration
+## 연동
 
-- [WebSocket and reindex contract](docs/api-contract.md)
-- [Full-stack and cloud handoff](docs/team-handoff.md)
-- [CLOVA proto setup](proto/README.md)
+- [WebSocket 및 재색인 계약](docs/api-contract.md)
+- [풀스택 및 클라우드 인수인계](docs/team-handoff.md)
+- [CLOVA proto 설정](proto/README.md)
 
-## Verification
+## 검증
 
 ```bash
 pytest
 ruff check .
 ```
 
-Tests use fakes and do not call CLOVA, Gemini, or PostgreSQL unless an explicit
-integration environment is configured.
+명시적인 통합 환경을 구성하지 않는 한 테스트는 가짜 구현을 사용하며 CLOVA, Gemini 또는 PostgreSQL을 호출하지 않습니다.
 
-Legacy MySQL/Qdrant order, owner, and cart endpoints are not exposed by this
-service. Their physical removal is a separate P2 cleanup only for deployments
-that still contain the deprecated code.
+레거시 MySQL/Qdrant 주문, 소유자 및 장바구니 엔드포인트는 이 서비스에서 노출하지 않습니다.
+물리적 제거는 폐기된 코드가 아직 남아 있는 배포 환경에 한해 P2에서 별도로 정리할 항목입니다.
