@@ -1,196 +1,133 @@
-# AI
-## **1. 문제 정의**
+# Silki AI
 
-1. **해결하려는 문제가 무엇인가?**
-    1. 식당, 병원, 대중교통 등 일상 전반에 무인 키오스크가 빠르게 확산됨에 따라 이에 익숙하지 않는 디지털 취약계층(고령층)의 디지털 소외 및 일상생활 속 불편함 발생
-    
-    !디지털취약계층(국가통계포털)
-    
-    디지털취약계층(국가통계포털)
-    
-2. **누가 이 문제를 겪는가? (타깃 사용자)**
-    1. 무인 키오스크 사용에 익숙하지 않는 디지털 취약계층
-    2. 무인 키오스크의 터치 조작과 복잡한 절차에 어려움을 느끼는 노년층
-    3. 원하는 메뉴의 특징은 알지만 정확한 메뉴를 모르는 사용자
-3. **왜 이 문제가 중요한가?**
-    1. 디지털 기술의 발전과 확산으로 무인 키오스크 사용이 일상화되고 있지만, 고령층과 디지털 취약 계층에게 기존 키오스크는 복잡한 화면 구성과 어려운 조작 방식으로 인해 새로운 생활 장벽이 될 수 있다. 따라서 누구나 쉽게 디지털 서비스를 이용할 수 있도록 접근성과 사용성을 개선할 필요가 있다.
-    
-    ⇒ **디지털 기술을 사용할 수 있는 능력이 생활 서비스를 이용할 수 있는 자격이 되어서는 안 된다!**
-    
+Silki AI is an independently implemented FastAPI service for real-time Korean
+speech transcription and semantic menu recommendation.
 
----
+```text
+React ── WSS /ai/ws ──> FastAPI ── gRPC ──> CLOVA Speech
+                              │
+                              ├──> Gemini query refinement
+                              └──> Sentence embedding ──> PostgreSQL + pgvector
+```
 
-## **2. 시장 분석**
+Spring Boot remains the source of truth for menus, carts, prices, availability,
+and orders. This service returns candidates only; it never confirms an order or
+mutates a cart.
 
-**유사 서비스 / 경쟁 서비스 분석(1~2개)**
+## P1 behavior
 
-- 배리어프리 키오스크
-    
-    !스크린샷 2026-08-19 오전 10.00.11.png
-    
-    - 장애인과 고령자 등 사회적 약자가 차별 없이 이용할 수 있도록 음성 안내, 높이 조절, 수어 영상, 점자 패드 등을 갖춘 무인 정보 단말기
-    - **키오스크 메뉴 미러링 기능 제공**
-        - 주문 고객이 많을 때 키오스크 사용 시간이 부담되는 고객을 위해 핸드폰 미러링 기능 제공
-        - 배리어프리 키오스크 하드웨어 도입이 필요하지 않은 소형 매장의 경우 비버 QR오더로 미러링 기능 이용 가능
-- https://dord.co.kr/
-    
-    !image.png
-    
-    - 음성 인식을 통한 주문
-    - ‘3초’ 안에 주문 가능
+- Raw PCM streaming: 16 kHz, mono, signed 16-bit little-endian.
+- Application-owned turn lifecycle with 1.5 s silence and a maximum 2.5 s wait
+  for an incomplete Korean utterance.
+- Separate `sessionId` and `turnId` on every asynchronous event.
+- Gemini `gemini-3.5-flash-lite` only refines final STT into `search_query` and
+  menu attributes. Invalid, slow, or failed responses fall back to deterministic
+  extraction and set `degraded=true`.
+- Store-isolated pgvector search over menu name, description, category, and tags.
+- Spring-triggered, revision-safe reindexing from the authoritative menu table.
+- Short-lived Spring-signed access tokens with audience `ai-ws`.
 
-**기술적 차별성(남들과 다른 기술적 강점 또는 시도)**
+Redis-backed one-time `jti` consumption is intentionally left for P2.
 
-- 경쟁 서비스 방식 대비 새로운 점:
-    - 묘사에 따른 메뉴추천
-        - 달달한 커피줘 → 카페라떼, 바닐라라떼….등
-        - 카페인이 적은 커피 줘→ 디카페인커피
-    - 어르신들 사투리 인식
-- 배리어프리 키오스크
-    - 배리어프리 키오스크의 경우 음성 안내를 통해서 사용자의 동작을 유도하지만, 우리 서비스(실키)의 경우 **사용자가 직접 음성 명령을 통해 원하는 메뉴를 주문**할 수 있음
-    - 실키의 경우 **휴대폰 웹앱 형태로 별도의 높이 조절, 마이크 등이 필요하지 않음**
-- 위 키오스크(배리어프리 키오스크, 닥터오더)를 가진 매장에서만 이용 가능하다는 단점
-    
-    → 실키의 경우, **가게의 QR인식을 통해서 어디서든 통일된 UI를 통해서 한번의 학습만으로 이용 가능**함
-    
-- 타켓층을 고려하여 간결하고 명확한 UI를 제공하여, UX 향상
+## Repository layout
 
----
+```text
+silki_ai/                 FastAPI application and runtime composition
+  websocket_api.py        WSS session orchestration and event contracts
+  clova.py                CLOVA Speech gRPC provider adapter
+  turn_manager.py         application-owned utterance finalization
+  nlp.py                  STT-to-search intent normalization and fallback
+  recommendation.py       embedding and candidate retrieval orchestration
+  pgvector_store.py       store-isolated pgvector search
+  reindex.py              Spring-triggered menu embedding synchronization
+prompts/                  Gemini query-refinement prompt
+evals/                    deterministic evaluation data and runner
+experiments/              non-production experiment workspace
+proto/                    official CLOVA protocol setup instructions
+tests/                    offline unit and contract tests
+```
 
-## **3. 핵심 기능 정의**
+“Intent” in this repository means search-query and menu-attribute extraction.
+It does not mean selecting a menu, changing a cart, or confirming an order.
 
-**서비스의 핵심 컨셉 한 줄 요약**
+## Required configuration
 
-- **디지털 소외 계층을 위한 음성, 터치 키오스크 서비스**
+Keep real values in a local `.env` or the deployment Secret Manager; never put
+them in source control.
 
-**이번 해커톤에서 구현할 핵심 기능**
+| Value | Environment variable | Provider/owner |
+| --- | --- | --- |
+| CLOVA streaming Secret Key | `SILKI_AI_CLOVA_SECRET_KEY` | Naver Cloud CLOVA Speech Basic long-sentence domain |
+| CLOVA gRPC target | `SILKI_AI_CLOVA_GRPC_TARGET` | Fixed default: `clovaspeech-gw.ncloud.com:50051` |
+| Gemini API key | `SILKI_AI_GEMINI_API_KEY` | Google AI Studio / Gemini API |
+| Spring JWT verification public key | `SILKI_AI_JWT_PUBLIC_KEY` | Full-stack/Spring team |
+| Spring-to-AI shared secret | `SILKI_AI_INTERNAL_API_KEY` | Generate and share through Secret Manager |
+| PostgreSQL connection URL | `SILKI_AI_DATABASE_URL` | Cloud/database team |
 
-- 핵심 기능 1
-    
-    ### 기능명
-    
-    - 음성 인식 기반 장바구니
-    
-    ### 기능 설명
-    
-    - 사용자의 음성을 인식하여 옵션, 수량 등을 나눠서 장바구니에 담아주는 기능
-    
-    ### 사용자 가치
-    
-    - 주문 절차 간소화 가능
-    - 복잡한 화면 구성을 통해 메뉴를 골라야하는 어려움이 줄어듦
-    
-- 핵심 기능 2
-    
-    ### 기능명
-    
-    - 구어체 및 묘사 표현에 따른 AI 메뉴 검색 및 추천
-    
-    ### 기능 설명
-    
-    - 사용자가 정확한 메뉴명이 아닌 “달달하고 시원한 커피 하나 줘” 라고 말을 했을 때, 바닐라라떼나 카페라떼를 추천해준다
-    
-    ### 사용자 가치
-    
-    - 정확한 메뉴명을 이야기 하지 않더라도 AI추천을 통해 장바구니 담고 음료 주문 가능
+CLOVA streaming does not require a CSR Client ID or a long-sentence Invoke URL.
+The Spring signing private key must remain in Spring; AI receives only its public
+verification key. The public embedding model does not require a Hugging Face token.
 
-**핵심 기능 작성 체크리스트**
+## Local setup
 
-- 아래 항목을 순서대로 확인하며 기능을 선정하세요.
-    - [ ]  문제 해결 기여도 : 이 기능이 핵심 문제 해결에 직접적으로 기여하는가?
-    - [ ]  해커톤 일정 내 구현 가능 : 제한된 시간 안에 실제 동작하는 형태로 구현 가능한가?
-    - [ ]  사용자 가치 명확성 : 사용자가 이 기능을 통해 어떤 직접적인 이득을 얻는가?
-    - [ ]  구조적 필수 기능 : 서비스 실행에 필수적인 흐름(입력 → 처리 → 결과)이 포함되어 있는가?
-    - [ ]  기능 목적의 간결성 : 기능의 필요성을 한 문장으로 명확히 설명할 수 있는가?
+Requirements: Python 3.11+, Docker, a CLOVA Speech Basic long-sentence domain,
+and a Gemini API key.
 
-**예상되는 기대효과**
+```bash
+cp .env.example .env
+docker compose up -d postgres
+python -m venv .venv
+source .venv/bin/activate
+pip install -e '.[dev]'
+```
 
-- 서비스 사용 전후 변화
-    - 전: 복잡한 화면을 여러 단계로 조작하며 익숙하지 않은 메뉴와 옵션을 직접 보며 선택해야한다.
-    - 후: 원하는 맛이나 온도를 추상적으로 말하면 AI가 메뉴 후보를 찾아주고 주문과정을 안내해준다.
-- 사용자에게 주는 직접적인 이득
-    - 정확한 메뉴명을 몰라도/이야기하지 않아도 주문 가능
-    - 주문단계에서 화면 탐색 시간 감소
-    - 무인 키오스크 사용에 대한 불안감과 심리적 부담 감소
-- 시너지 효과 등
-    - 조작이 미숙한 사용자에게 직원의 안내 부담 해소 가능
-    - 디지털 취약계층도 무인 주문 서비스를 이용할 수 있다는 환경 조성
-    - 향후 카페 뿐 아니라 주문이 복잡한 패스트푸드점, 식당 등 다양한 무인 안내로 확장 가능
+Copy Naver Cloud's current official `nest.proto` from its streaming API guide,
+place it at `proto/nest.proto`, and generate the client:
 
----
+```bash
+python scripts/generate_clova_proto.py
+```
 
-## **4. 기술 스택 & 기술적 차별성**
+The Docker build intentionally requires `proto/nest.proto` and generates the
+Python stubs inside the image. A fresh clone therefore fails fast at build time
+until the official protocol file is supplied, instead of producing an image
+whose WebSocket fails only at runtime.
 
-**기술 스택(프론트/백엔드/AI/기타)**
+The embedding model is public and needs no API key. For production, either bake
+its cache into the image or permit Hugging Face download egress/cache and set
+`SILKI_AI_EMBEDDING_PRELOAD=true`.
 
-- AI
-    - Python
-    - FastAPI
-    - STT (셋 중 비교)
-        - NAVER CLOVA CSR
-        - VITO `sommers_ko`
-        - GPT-4o mini Transcribe
-    - Vector DB
-        - pgvector
-    - 텍스트 임베딩 모델
-        - jhgan/ko-sroberta-multitask
-    - RapidFuzz / FuzzyWuzzy
-- DB
-    - MariaDB(RDS) + Vector DB(SaaS)
-        - 무난하다. mysql보다 자료 호환성이 적다. DB두곳  메뉴  id 동기화가 필요하다.
-    - MYSQL+Vector DB
-        - 자료가 많고 무난하다. DB두곳  메뉴  id 동기화가 필요하다.
-    - PostgreSQL+pgvector
-        - 익숙한 분이있나요?
-        - RDS와 vector DB를 별도로 운영하지 않아도되므로 메뉴 id 동기화가 필요없다
-- 백엔드
-    - Java, Spring Boot, SSE
-    - (AI BE) Python, FastAPI
-- 프론트엔드
-    - React, JS, Vite, Tailwind CSS
-- 클라우드
-    - Docker, GitHub Actions, S3, RDS, CloudFront
-- 기타
-    - Figma(UI)
+Run the API:
 
-**기술 적용 전략 (이번 프로젝트에서 기술을 어떻게 적용할 것인가?)**
+```bash
+uvicorn silki_ai.app:app --reload
+```
 
-- 해당 기술을 선택한 이유:
-    - RDS: 메뉴 가격, 옵션, 주문내역 등 정확성이 필요한 정형 데이터 관리.
-    - 백터 DB(qdrant or pgvector): 정확한 메뉴명 대신 “달달한 것”, “카페인이 적은 커피”와 같은 모호한 표현에도 검색이 가능하도록 기술선택
-    - Docker, GitHub Actions:  컨테이너 및 CI/CD구축
-    - S3: 이미지 등 정적 파일을 저장한다. 프론트엔드와 api서버 분리해 ec2는 api처리에 집중하도록 한다.
-    - CloudFront: HTTPS제공하며 안정적인 보안환경을 구성한다. 캐시를 통해 프론트엔드 파일을 빠르게 전달한다.
+Health endpoints are available at `/health/live` and `/health/ready`. The public
+WebSocket path is `/ai/ws`; infrastructure should route this path to FastAPI with
+WebSocket upgrade enabled.
 
-**예상 기술 리스크 & 해결 전략(리스크 관리)**
+Readiness requires the PostgreSQL source/AI tables, JWT public key, CLOVA Secret
+Key, generated CLOVA protocol stubs, and the internal reindex credential. A
+missing Gemini key does not make the service unready because the deterministic
+`degraded=true` path is an intentional availability fallback.
 
-- 구체적인 실현 가능성:
-    - 메뉴 추천은 문장 임베딩 모델과 Vector DB(발화의 매장 메뉴명·설명·태그를 벡터화)를 활용하여 구현 가능하다.
-    - 낮은 유사도 또는 여러 후보가 검색되는 경우 사용자 재확인 화면을 제공한다.
-- 예상되는 기술적 문제:
-    - STT가 주변 소음이나 발음 때문에 주문을 잘못 인식 할 수 있다.
-    - HTTPS 및 CORS 통신오류: 브라우저 마이크 기능이 HTTPS 환경에서만 정상적으로 허용 될 수 있다. S3주소 나 EC2 HTTP로 접근시 마이크가 작동하지 않을 수 있다.
-- 해결 전략:
-    - STT결과로 바로 주문하지 않고 화면과 TTS로 사용자에게 재 확인한다. (MVP는 화면 텍스트로)
-    - HTTPS 및 CORS 통신오류: 빌드파일은 S3에 저장하고 CloudFront를 통해 HTTPS로 제공한다. 백엔드 API도  HTTPS로 노출, CloudFront에서 api요청을 백엔드 서버로 전달하여 할 때 동일한 도메인으로 접근하도록 구성한다.
+## Integration
 
----
+- [WebSocket and reindex contract](docs/api-contract.md)
+- [Full-stack and cloud handoff](docs/team-handoff.md)
+- [CLOVA proto setup](proto/README.md)
 
-## **5. 역할 분담 (Team Roles)**
+## Verification
 
-| 이름 | 과정명 | 역할 | 담당 업무 |
-| --- | --- | --- | --- |
-| leon.baek | 인공지능 | 음성인식/AI |  |
-| sean.lee | 인공지능 | 음성인식/AI |  |
-| hailey.kwon | 클라우드 | 인프라 |  |
-| juno.kim | 풀스택 | FE |  |
-| jun.kim | 풀스택 | BE |  |
-| finn.jeong | 풀스택 | BE |  |
+```bash
+pytest
+ruff check .
+```
 
--출처: 
+Tests use fakes and do not call CLOVA, Gemini, or PostgreSQL unless an explicit
+integration environment is configured.
 
-https://kosis.kr/statHtml/statHtml.do?sso=ok&returnurl=https%3A%2F%2Fkosis.kr%3A443%2FstatHtml%2FstatHtml.do%3Fmode%3D%26conn_path%3DI2%26list_id%3D%26dbUser%3DNSI.%26tblId%3DDT_12017N008%26vw_cd%3DMT_ZTITLE%26itm_id%3D%26language%3Dko%26pub%3D%26orgId%3D127%26
-
-https://www.dailypop.kr/news/articleView.html?idxno=98093
-
-https://v.daum.net/v/20260426141225794?utm_source=chatgpt.com
+Legacy MySQL/Qdrant order, owner, and cart endpoints are not exposed by this
+service. Their physical removal is a separate P2 cleanup only for deployments
+that still contain the deprecated code.

@@ -1,0 +1,283 @@
+"""Turn-final query normalization for menu retrieval.
+
+Gemini is deliberately kept behind a narrow boundary: it may only rewrite a final
+STT transcript into :class:`GeminiQuery`.  It never sees an API capable of selecting
+a menu, confirming an order, or mutating a cart.  Every provider failure falls back
+to deterministic local extraction so speech sessions can continue in degraded mode.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from silki_ai.contracts import (
+    Caffeine,
+    GeminiQuery,
+    SearchAttributes,
+    Sweetness,
+    Temperature,
+)
+
+logger = logging.getLogger(__name__)
+
+
+DEFAULT_SYSTEM_INSTRUCTION = """
+당신은 한국어 키오스크 메뉴 검색어 정규화기다.
+최종 음성 인식 문장을 검색용 문장과 검색 속성으로만 변환하라.
+반환 객체는 제공된 JSON 스키마를 정확히 따라야 한다.
+temperature는 ice 또는 hot, sweetness는 low/medium/high, caffeine은
+none/low/normal 중 문장에 근거가 있는 값만 사용하라.
+메뉴를 선택하거나 menuId를 만들지 말고, 수량·주문 확정·장바구니 작업을
+판단하거나 반환하지 마라. 문장에 근거가 없는 속성은 null 또는 빈 배열로 둔다.
+""".strip()
+
+
+class _GeminiAttributesSchema(BaseModel):
+    """Provider-only snake_case schema; public contracts remain camelCase."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: str | None
+    temperature: Temperature | None
+    sweetness: Sweetness | None
+    caffeine: Caffeine | None
+    flavor_tags: list[str]
+    excluded_tags: list[str]
+
+
+class _GeminiResponseSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    search_query: str
+    attributes: _GeminiAttributesSchema
+
+
+class GeminiModels(Protocol):
+    """Small provider seam used by the runtime and unit tests."""
+
+    async def generate_content(self, **kwargs: Any) -> Any: ...
+
+
+@dataclass(frozen=True, slots=True)
+class QueryNormalizationResult:
+    """A retrieval query plus whether deterministic fallback was used."""
+
+    query: GeminiQuery
+    degraded: bool
+
+    @property
+    def search_query(self) -> str:
+        return self.query.search_query
+
+    @property
+    def attributes(self) -> SearchAttributes:
+        return self.query.attributes
+
+
+_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("coffee", ("커피", "아메리카노", "라떼", "에스프레소", "카푸치노", "모카")),
+    ("tea", ("티", "홍차", "녹차", "말차", "밀크티", "우롱차", "허브차")),
+    ("ade", ("에이드", "에이드류")),
+    ("smoothie", ("스무디", "프라페", "블렌디드")),
+    ("dessert", ("디저트", "케이크", "쿠키", "빵", "베이커리")),
+)
+
+_FLAVOR_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("chocolate", ("초콜릿", "초코", "코코아")),
+    ("caramel", ("카라멜", "캐러멜")),
+    ("vanilla", ("바닐라",)),
+    ("nutty", ("고소", "견과", "너티")),
+    ("fruity", ("과일", "프루티")),
+    ("citrus", ("시트러스", "레몬", "라임", "오렌지", "자몽")),
+    ("mint", ("민트",)),
+)
+
+_EXCLUSION_SUFFIX = re.compile(r"(?:빼|제외|말고|싫|없|안\s*들)")
+
+
+def _contains_any(text: str, words: tuple[str, ...]) -> bool:
+    return any(word in text for word in words)
+
+
+def _is_excluded(text: str, words: tuple[str, ...]) -> bool:
+    for word in words:
+        start = 0
+        while (position := text.find(word, start)) >= 0:
+            before = text[max(0, position - 5) : position]
+            after = text[position + len(word) : position + len(word) + 8]
+            if _EXCLUSION_SUFFIX.search(after) or re.search(r"(?:없는|없는\s*걸)\s*$", before):
+                return True
+            start = position + len(word)
+    return False
+
+
+def extract_attributes(transcript: str) -> SearchAttributes:
+    """Extract a conservative, deterministic subset of menu attributes.
+
+    The canonical values are intentionally small and stable.  The Spring-owned menu
+    source should expose the same values for attribute filters; unknown phrases stay
+    unset and are still represented by the semantic query embedding.
+    """
+
+    text = " ".join(transcript.strip().lower().split())
+
+    category = next(
+        (canonical for canonical, words in _CATEGORY_RULES if _contains_any(text, words)),
+        None,
+    )
+
+    temperature: str | None = None
+    if _contains_any(text, ("아이스", "차갑", "차가", "시원", "얼음", "냉")):
+        temperature = "ice"
+    elif _contains_any(text, ("핫", "따뜻", "뜨겁", "데운")):
+        temperature = "hot"
+
+    sweetness: str | None = None
+    if re.search(r"(?:안\s*(?:단|달)|달지\s*않|덜\s*달|단맛\s*(?:빼|없이|적))", text):
+        sweetness = "low"
+    elif re.search(r"(?:당도|단맛)(?:는|은|가)?\s*(?:보통|중간|적당)", text):
+        sweetness = "medium"
+    elif _contains_any(text, ("달달", "달콤", "단 거", "단것", "단맛")):
+        sweetness = "high"
+
+    caffeine: str | None = None
+    if _contains_any(text, ("디카페인", "카페인 없이", "카페인 없는", "무카페인")):
+        caffeine = "none"
+    elif re.search(r"카페인(?:이|을|은)?\s*(?:적|낮|조금)", text):
+        caffeine = "low"
+    elif _contains_any(text, ("카페인", "샷", "각성")):
+        caffeine = "normal"
+
+    flavor_tags: list[str] = []
+    excluded_tags: list[str] = []
+    for canonical, words in _FLAVOR_RULES:
+        if not _contains_any(text, words):
+            continue
+        target = excluded_tags if _is_excluded(text, words) else flavor_tags
+        target.append(canonical)
+
+    return SearchAttributes(
+        category=category,
+        temperature=temperature,
+        sweetness=sweetness,
+        caffeine=caffeine,
+        flavor_tags=flavor_tags,
+        excluded_tags=excluded_tags,
+    )
+
+
+def deterministic_fallback(transcript: str) -> GeminiQuery:
+    """Keep the original STT text and add only rule-supported attributes."""
+
+    normalized = " ".join(transcript.strip().split())
+    if not normalized:
+        raise ValueError("a final STT transcript must not be blank")
+    return GeminiQuery(search_query=normalized, attributes=extract_attributes(normalized))
+
+
+# Stable public name used by offline prompt/evaluation tooling.
+deterministic_refinement = deterministic_fallback
+
+
+class GeminiQueryNormalizer:
+    """Normalize final STT with Gemini and fail closed to local extraction.
+
+    ``client`` is injectable to keep provider calls testable.  When omitted, the
+    Google Gen AI client is created lazily from ``api_key``.  Prompt text can be
+    supplied directly or loaded from a path by the composition root.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None,
+        model: str = "gemini-3.5-flash-lite",
+        timeout_seconds: float = 3.0,
+        client: Any | None = None,
+        system_instruction: str | None = None,
+        prompt_path: str | Path | None = None,
+    ) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        if system_instruction is not None and prompt_path is not None:
+            raise ValueError("provide system_instruction or prompt_path, not both")
+
+        if prompt_path is not None:
+            system_instruction = Path(prompt_path).read_text(encoding="utf-8").strip()
+
+        self._model = model
+        self._timeout_seconds = timeout_seconds
+        self._system_instruction = system_instruction or DEFAULT_SYSTEM_INSTRUCTION
+        self._client = client
+        if self._client is None and api_key:
+            from google import genai
+
+            self._client = genai.Client(api_key=api_key)
+
+    async def normalize(self, transcript: str) -> QueryNormalizationResult:
+        """Return a strict query result, using deterministic fallback on any failure."""
+
+        fallback = deterministic_fallback(transcript)
+        if self._client is None:
+            return QueryNormalizationResult(query=fallback, degraded=True)
+
+        try:
+            async with asyncio.timeout(self._timeout_seconds):
+                raw_response = await self._client.aio.models.generate_content(
+                    model=self._model,
+                    contents=f"최종 STT 문장:\n{fallback.search_query}",
+                    config=self._generation_config(),
+                )
+            query = self._parse_response(raw_response)
+            return QueryNormalizationResult(query=query, degraded=False)
+        except Exception as exc:  # provider/schema boundary; cancellation is not swallowed
+            logger.warning("Gemini query normalization fell back (%s)", type(exc).__name__)
+            return QueryNormalizationResult(query=fallback, degraded=True)
+
+    def _generation_config(self) -> Any:
+        from google.genai import types
+
+        return types.GenerateContentConfig(
+            system_instruction=self._system_instruction,
+            temperature=0,
+            response_mime_type="application/json",
+            # Let the SDK translate the Pydantic model into Gemini's supported
+            # schema subset instead of sending unsupported validation keywords.
+            response_schema=_GeminiResponseSchema,
+            http_options=types.HttpOptions(timeout=int(self._timeout_seconds * 1000)),
+        )
+
+    @staticmethod
+    def _parse_response(response: Any) -> GeminiQuery:
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, GeminiQuery):
+            return parsed
+        if isinstance(parsed, BaseModel):
+            return GeminiQuery.model_validate(parsed.model_dump())
+        if isinstance(parsed, Mapping):
+            return GeminiQuery.model_validate(parsed)
+
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Gemini returned no structured content")
+        try:
+            return GeminiQuery.model_validate_json(text)
+        except ValidationError:
+            raise
+
+    async def aclose(self) -> None:
+        """Close an owned/injected provider client when it exposes an async close."""
+
+        if self._client is None:
+            return
+        close = getattr(getattr(self._client, "aio", None), "aclose", None)
+        if close is not None:
+            await close()
