@@ -90,8 +90,36 @@ class QueryNormalizationResult:
 
 
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("coffee", ("커피", "아메리카노", "라떼", "에스프레소", "카푸치노", "모카")),
-    ("tea", ("티", "홍차", "녹차", "말차", "밀크티", "우롱차", "허브차")),
+    (
+        "coffee",
+        (
+            "커피",
+            "아메리카노",
+            "카페 라떼",
+            "에스프레소",
+            "카푸치노",
+            "모카",
+            "마끼아또",
+            "콜드브루",
+            "콜드 브루",
+        ),
+    ),
+    (
+        "tea",
+        (
+            "티",
+            "홍차",
+            "녹차",
+            "말차",
+            "밀크티",
+            "우롱차",
+            "허브차",
+            "캐모마일",
+            "대추차",
+            "유자차",
+            "쌍화차",
+        ),
+    ),
     ("ade", ("에이드", "에이드류")),
     ("smoothie", ("스무디", "프라페", "블렌디드")),
     ("dessert", ("디저트", "케이크", "쿠키", "빵", "베이커리")),
@@ -105,6 +133,15 @@ _FLAVOR_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fruity", ("과일", "프루티")),
     ("citrus", ("시트러스", "레몬", "라임", "오렌지", "자몽")),
     ("mint", ("민트",)),
+    ("strawberry", ("딸기",)),
+    ("peach", ("복숭아",)),
+    ("grape", ("청포도", "포도")),
+    ("sweet_potato", ("고구마",)),
+    ("green_tea", ("녹차", "말차")),
+    ("yogurt", ("요거트",)),
+    ("jujube", ("대추",)),
+    ("yuzu", ("유자",)),
+    ("herbal", ("캐모마일", "허브")),
 )
 
 _EXCLUSION_SUFFIX = re.compile(r"(?:빼|제외|말고|싫|없|안\s*들)")
@@ -166,7 +203,7 @@ def extract_attributes(transcript: str) -> SearchAttributes:
     temperature: str | None = None
     if _contains_any(text, ("아이스", "차갑", "차가", "시원", "얼음", "냉")):
         temperature = "ice"
-    elif _contains_any(text, ("핫", "따뜻", "뜨겁", "데운")):
+    elif _contains_any(text, ("핫", "따뜻", "뜨겁", "데운", "따신", "뜨신")):
         temperature = "hot"
 
     sweetness: str | None = None

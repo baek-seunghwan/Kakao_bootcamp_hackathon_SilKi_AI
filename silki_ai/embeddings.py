@@ -66,7 +66,9 @@ class SentenceTransformerEmbedder:
     def _load_model(self) -> Any:
         from sentence_transformers import SentenceTransformer
 
-        return SentenceTransformer(self.model_name)
+        # Production runs on CPU-only EC2. Keep that execution contract explicit
+        # on every host so deployments remain deterministic.
+        return SentenceTransformer(self.model_name, device="cpu")
 
     @property
     def loaded(self) -> bool:

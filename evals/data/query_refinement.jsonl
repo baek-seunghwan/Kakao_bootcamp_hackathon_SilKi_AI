@@ -6,4 +6,9 @@
 {"id":"dialect-001","utterance":"시원하고 달달한 거 한 잔 주이소","expected":{"temperature":"ice","sweetness":"high","caffeine":null}}
 {"id":"exclude-001","utterance":"초콜릿 맛 말고 상큼한 음료","expected":{"temperature":null,"sweetness":null,"caffeine":null}}
 {"id":"hesitation-001","utterance":"어 그 따뜻한... 카페인 없는 걸로","expected":{"temperature":"hot","sweetness":null,"caffeine":"none"}}
-
+{"id":"quantity-001","utterance":"아이스 아메리카노 두 잔","expected":{"search_query":"아이스 아메리카노","quantity":2,"category":"coffee","temperature":"ice"}}
+{"id":"option-001","utterance":"아메리카노 샷 두 개 추가","expected":{"search_query":"아메리카노 샷 두 개 추가","quantity":1,"category":"coffee"}}
+{"id":"catalog-coldbrew-001","utterance":"콜드 브루 주세요","expected":{"category":"coffee"}}
+{"id":"catalog-strawberry-001","utterance":"딸기 라떼 주세요","expected":{"category":null,"flavor_tags":["strawberry"]}}
+{"id":"catalog-yuzu-001","utterance":"따뜻한 유자차 한 잔","expected":{"search_query":"따뜻한 유자차","quantity":1,"category":"tea","temperature":"hot","flavor_tags":["yuzu"]}}
+{"id":"dialect-002","utterance":"따신 대추차 한 잔 주이소","expected":{"search_query":"따신 대추차 주이소","quantity":1,"category":"tea","temperature":"hot","flavor_tags":["jujube"]}}

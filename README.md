@@ -64,15 +64,17 @@ Spring 서명 개인 키는 Spring에만 남아 있어야 하며, AI에는 공�
 
 ## 로컬 설정
 
-요구 사항: Python 3.11 이상, Docker, CLOVA Speech Basic 장문 인식 도메인, Gemini API 키.
+요구 사항: Python 3.11 이상, uv, Docker, CLOVA Speech Basic 장문 인식 도메인, Gemini API 키.
 
 ```bash
 cp .env.example .env
 docker compose up -d postgres
-python -m venv .venv
+uv sync --frozen --extra dev
 source .venv/bin/activate
-pip install -e '.[dev]'
 ```
+
+Linux/EC2에서는 일반 `pip install` 대신 위의 `uv sync --frozen` 또는 Docker 이미지를
+사용해야 CPU 전용 PyTorch 인덱스와 잠금 파일이 그대로 적용됩니다.
 
 저장소에 포함된 공식 `proto/nest.proto`로 클라이언트를 생성하세요.
 
@@ -83,7 +85,10 @@ python scripts/generate_clova_proto.py
 Docker 빌드도 같은 `proto/nest.proto`를 사용해 이미지 내부에서 Python 스텁을 생성합니다.
 따라서 로컬, CI, 배포 이미지가 동일한 CLOVA 계약을 사용합니다.
 
-임베딩 모델은 공개되어 있어 API 키가 필요하지 않습니다. 프로덕션에서는 캐시를 이미지에 포함하거나 Hugging Face 다운로드 이그레스/캐시를 허용하고 `SILKI_AI_EMBEDDING_PRELOAD=true`를 설정하세요.
+임베딩 모델은 공개되어 있어 API 키가 필요하지 않습니다. EC2 배포는 CPU 전용 PyTorch와
+`device="cpu"`를 사용하므로 GPU 드라이버가 필요하지 않습니다. 프로덕션에서는 모델 캐시를
+이미지에 포함하거나 Hugging Face 다운로드 이그레스/캐시를 허용하고
+`SILKI_AI_EMBEDDING_PRELOAD=true`를 설정하세요.
 
 API 실행:
 

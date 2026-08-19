@@ -20,8 +20,18 @@ dependencies = [
   "psycopg[binary,pool]>=3.2,<4",
   "pgvector>=0.4,<1",
   "sentence-transformers>=5.1,<6",
+  "torch==2.13.0; sys_platform == 'darwin'",
+  "torch==2.13.0+cpu; sys_platform != 'darwin'",
   "webrtcvad-wheels>=2.0.14,<3",
 ]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [project.optional-dependencies]
 dev = [

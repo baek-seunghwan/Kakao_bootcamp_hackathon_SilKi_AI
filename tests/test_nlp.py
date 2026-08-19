@@ -77,6 +77,18 @@ def test_temperature_word_does_not_turn_cold_drink_into_tea() -> None:
     assert query.attributes.sweetness == "low"
 
 
+def test_noncoffee_latte_does_not_get_a_false_coffee_filter() -> None:
+    query = deterministic_fallback("딸기 라떼")
+
+    assert query.attributes.category is None
+    assert query.attributes.flavor_tags == ["strawberry"]
+
+
+def test_catalog_tea_and_cold_brew_use_canonical_categories() -> None:
+    assert deterministic_fallback("콜드 브루").attributes.category == "coffee"
+    assert deterministic_fallback("캐모마일").attributes.category == "tea"
+
+
 @pytest.mark.asyncio
 async def test_gemini_returns_only_valid_structured_query() -> None:
     models = FakeModels(

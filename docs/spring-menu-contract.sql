@@ -19,12 +19,7 @@ CREATE TABLE IF NOT EXISTS public.menus (
     caffeine TEXT NULL CHECK (
         caffeine IS NULL OR caffeine IN ('none', 'low', 'normal')
     ),
-    flavor_tags TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[] CHECK (
-        flavor_tags <@ ARRAY[
-            'chocolate', 'caramel', 'vanilla', 'nutty',
-            'fruity', 'citrus', 'mint'
-        ]::TEXT[]
-    ),
+    flavor_tags TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     is_available BOOLEAN NOT NULL DEFAULT TRUE,
     PRIMARY KEY (store_id, menu_id)
 );

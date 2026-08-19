@@ -16,7 +16,11 @@ def main() -> int:
             continue
         case = json.loads(line)
         result = deterministic_refinement(case["utterance"])
-        actual = result.attributes.model_dump()
+        actual = {
+            "search_query": result.search_query,
+            "quantity": result.quantity,
+            **result.attributes.model_dump(),
+        }
         expected = case["expected"]
         ok = all(actual.get(key) == value for key, value in expected.items())
         total += 1
