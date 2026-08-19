@@ -97,6 +97,15 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("vad_aggressiveness", mode="before")
+    @classmethod
+    def coerce_vad_aggressiveness(cls, value: object) -> object:
+        """Convert integer environment variables before validating the allowed range."""
+
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value)
+        return value
+
     @field_validator("jwt_algorithms")
     @classmethod
     def require_asymmetric_algorithms(cls, value: tuple[str, ...]) -> tuple[str, ...]:
