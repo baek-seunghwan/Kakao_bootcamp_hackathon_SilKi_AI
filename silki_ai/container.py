@@ -9,7 +9,7 @@ from typing import Any
 from psycopg_pool import AsyncConnectionPool
 from webrtcvad import Vad
 
-from silki_ai.clova import ClovaStreamingClient
+from silki_ai.clova import ClovaStreamingClient, load_clova_keywords
 from silki_ai.config import Settings
 from silki_ai.embeddings import SentenceTransformerEmbedder
 from silki_ai.nlp import GeminiQueryNormalizer
@@ -145,11 +145,18 @@ class ApplicationContainer:
                 "durationThreshold": 20_000,
                 "syllableThreshold": 0,
             }
+        boosting_keywords = (
+            load_clova_keywords(self.settings.clova_keyword_file)
+            if self.settings.clova_keyword_boosting_enabled
+            else ()
+        )
         return ClovaStreamingClient(
             secret_key=secret.get_secret_value(),
             target=self.settings.clova_grpc_target,
             language=self.settings.clova_language,
             semantic_epd=semantic_epd,
+            boosting_keywords=boosting_keywords,
+            keyword_boosting_weight=self.settings.clova_keyword_weight,
             frame_bytes=self.settings.pcm_frame_bytes,
         )
 

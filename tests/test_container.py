@@ -44,3 +44,33 @@ def test_container_configures_semantic_epd_as_transcription_hint_only() -> None:
     speech = container.create_speech_client()
 
     assert speech.semantic_epd["gapThreshold"] == 1500
+
+
+def test_container_loads_code_side_keywords_at_weight_five(tmp_path) -> None:
+    keyword_file = tmp_path / "keywords.txt"
+    keyword_file.write_text("아이스 아메리카노\n아아\n아아\n", encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        clova_secret_key=SecretStr("test-secret"),
+        clova_keyword_file=keyword_file,
+        clova_keyword_weight=5,
+    )
+    container = ApplicationContainer(settings)
+
+    speech = container.create_speech_client()
+
+    assert speech.boosting_keywords == ("아이스 아메리카노", "아아")
+    assert speech.keyword_boosting_weight == 5.0
+
+
+def test_container_can_disable_code_side_keyword_boosting() -> None:
+    settings = Settings(
+        _env_file=None,
+        clova_secret_key=SecretStr("test-secret"),
+        clova_keyword_boosting_enabled=False,
+    )
+    container = ApplicationContainer(settings)
+
+    speech = container.create_speech_client()
+
+    assert speech.boosting_keywords == ()

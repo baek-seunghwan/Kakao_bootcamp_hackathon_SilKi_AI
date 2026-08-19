@@ -138,12 +138,14 @@ def test_blank_optional_environment_values_are_unset() -> None:
         _env_file=None,
         jwt_issuer="",
         clova_secret_key="",
+        clova_keyword_file="",
         gemini_api_key="",
         internal_api_key="",
     )
 
     assert settings.jwt_issuer is None
     assert settings.clova_secret_key is None
+    assert settings.clova_keyword_file is None
     assert settings.gemini_api_key is None
     assert settings.internal_api_key is None
 

@@ -9,6 +9,7 @@ presence when they are constructed.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -57,6 +58,9 @@ class Settings(BaseSettings):
     clova_secret_key: SecretStr | None = None
     clova_language: Literal["ko", "en", "ja"] = "ko"
     clova_semantic_epd: bool = True
+    clova_keyword_boosting_enabled: bool = True
+    clova_keyword_weight: float = Field(default=5.0, ge=0, le=5)
+    clova_keyword_file: Path | None = None
 
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
@@ -87,6 +91,7 @@ class Settings(BaseSettings):
     @field_validator(
         "jwt_issuer",
         "clova_secret_key",
+        "clova_keyword_file",
         "gemini_api_key",
         "internal_api_key",
         mode="before",

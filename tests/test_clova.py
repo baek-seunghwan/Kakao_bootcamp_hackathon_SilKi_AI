@@ -9,11 +9,15 @@ import pytest
 
 from silki_ai.clova import (
     _STOP,
+    CLOVA_MAX_KEYWORD_WEIGHT,
     ClovaAudioFormatError,
     ClovaEvent,
     ClovaEventKind,
     ClovaStreamingClient,
     TranscriptAssembler,
+    build_keyword_boosting_config,
+    load_clova_keywords,
+    normalize_clova_keywords,
     parse_clova_response,
 )
 
@@ -188,6 +192,44 @@ def test_stream_client_requires_bounded_queues() -> None:
         ClovaStreamingClient(secret_key="test-secret", request_queue_maxsize=0)
 
 
+def test_keyword_boosting_normalizes_deduplicates_and_uses_max_weight() -> None:
+    config = build_keyword_boosting_config(
+        [" 아이스   아메리카노 ", "아이스 아메리카노", "아아"]
+    )
+
+    assert normalize_clova_keywords([" 라떼 ", "라떼", "카페 라떼"]) == (
+        "라떼",
+        "카페 라떼",
+    )
+    assert config == {
+        "useDomainBoostings": False,
+        "keywordBoosting": {
+            "boostings": [
+                {
+                    "words": "아이스 아메리카노,아아",
+                    "weight": CLOVA_MAX_KEYWORD_WEIGHT,
+                }
+            ]
+        },
+    }
+
+
+def test_keyword_boosting_rejects_provider_invalid_values() -> None:
+    with pytest.raises(ValueError, match="cannot contain a comma"):
+        build_keyword_boosting_config(["라떼,아메리카노"])
+    with pytest.raises(ValueError, match="between 0 and 5"):
+        build_keyword_boosting_config(["라떼"], weight=5.1)
+
+
+def test_packaged_keyword_list_contains_clean_unique_20_menu_terms() -> None:
+    keywords = load_clova_keywords()
+
+    assert len(keywords) == 743
+    assert len(set(keywords)) == len(keywords)
+    assert "아이스 아메리카노" in keywords
+    assert "아아" in keywords
+
+
 @pytest.mark.asyncio
 async def test_close_discards_full_queues_without_blocking() -> None:
     client = ClovaStreamingClient(
@@ -251,6 +293,32 @@ async def test_stream_stays_open_across_audio_and_flush() -> None:
 
     await client.close()
     assert channel.closed is True
+
+
+@pytest.mark.asyncio
+async def test_stream_config_sends_direct_keyword_boosting() -> None:
+    channel = FakeChannel()
+    stub = FakeStub()
+    client = ClovaStreamingClient(
+        secret_key="test-secret",
+        boosting_keywords=["아이스 아메리카노", "아아"],
+        keyword_boosting_weight=5,
+        pb2_module=PB2,
+        pb2_grpc_module=SimpleNamespace(),
+        channel_factory=lambda _target: channel,
+        stub_factory=lambda _channel: stub,
+    )
+
+    await client.start()
+    await client.send_audio(b"\x01\x00" * 320)
+    await client.next_event()
+    config = json.loads(stub.requests[0].config.config)
+
+    assert config["useDomainBoostings"] is False
+    assert config["keywordBoosting"]["boostings"] == [
+        {"words": "아이스 아메리카노,아아", "weight": 5.0}
+    ]
+    await client.close()
 
 
 @pytest.mark.asyncio

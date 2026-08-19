@@ -12,12 +12,19 @@ import asyncio
 import importlib
 import inspect
 import json
+import math
 import sys
-from collections.abc import AsyncIterator, Callable, Mapping
+import unicodedata
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+CLOVA_MAX_KEYWORD_WEIGHT = 5.0
+CLOVA_MAX_BOOSTING_KEYWORDS = 1_000
+DEFAULT_CLOVA_KEYWORD_PATH = Path(__file__).resolve().parent / "resources" / "clova_keywords.txt"
 
 
 class ClovaEventKind(StrEnum):
@@ -56,6 +63,65 @@ class ClovaNotStarted(ClovaError):
 
 class ClovaAudioFormatError(ClovaError, ValueError):
     pass
+
+
+def normalize_clova_keywords(keywords: Iterable[str]) -> tuple[str, ...]:
+    """Normalize and deduplicate direct CLOVA boosting words, preserving order."""
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_keyword in keywords:
+        keyword = unicodedata.normalize("NFC", " ".join(str(raw_keyword).split()))
+        if not keyword or keyword in seen:
+            continue
+        if "," in keyword:
+            raise ValueError(f"CLOVA boosting keyword cannot contain a comma: {keyword!r}")
+        seen.add(keyword)
+        normalized.append(keyword)
+    if len(normalized) > CLOVA_MAX_BOOSTING_KEYWORDS:
+        raise ValueError(
+            f"CLOVA direct keyword boosting supports at most {CLOVA_MAX_BOOSTING_KEYWORDS} keywords"
+        )
+    return tuple(normalized)
+
+
+def load_clova_keywords(path: str | Path | None = None) -> tuple[str, ...]:
+    """Load one direct boosting keyword per line from the packaged or configured file."""
+
+    keyword_path = Path(path) if path is not None else DEFAULT_CLOVA_KEYWORD_PATH
+    try:
+        lines = keyword_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ClovaError(f"unable to load CLOVA keyword file: {keyword_path}") from exc
+    return normalize_clova_keywords(lines)
+
+
+def build_keyword_boosting_config(
+    keywords: Iterable[str], *, weight: float = CLOVA_MAX_KEYWORD_WEIGHT
+) -> dict[str, Any]:
+    """Build CLOVA's direct request-level keyword boosting configuration."""
+
+    normalized_keywords = normalize_clova_keywords(keywords)
+    normalized_weight = float(weight)
+    valid_weight = (
+        math.isfinite(normalized_weight) and 0 <= normalized_weight <= CLOVA_MAX_KEYWORD_WEIGHT
+    )
+    if not valid_weight:
+        raise ValueError(f"CLOVA keyword weight must be between 0 and {CLOVA_MAX_KEYWORD_WEIGHT:g}")
+    if not normalized_keywords:
+        return {}
+    return {
+        # Direct boostings and console/domain boostings cannot be used together.
+        "useDomainBoostings": False,
+        "keywordBoosting": {
+            "boostings": [
+                {
+                    "words": ",".join(normalized_keywords),
+                    "weight": normalized_weight,
+                }
+            ]
+        },
+    }
 
 
 class TranscriptAssembler:
@@ -195,6 +261,8 @@ class ClovaStreamingClient:
         target: str = "clovaspeech-gw.ncloud.com:50051",
         language: str = "ko",
         semantic_epd: Mapping[str, Any] | None = None,
+        boosting_keywords: Iterable[str] = (),
+        keyword_boosting_weight: float = CLOVA_MAX_KEYWORD_WEIGHT,
         pb2_module: str | ModuleType | Any | None = None,
         pb2_grpc_module: str | ModuleType | Any | None = None,
         channel_factory: ChannelFactory | None = None,
@@ -224,6 +292,14 @@ class ClovaStreamingClient:
             if semantic_epd is None
             else semantic_epd
         )
+        self.boosting_keywords = normalize_clova_keywords(boosting_keywords)
+        # Validate the provider range at construction time instead of failing
+        # only after a live gRPC stream has opened.
+        build_keyword_boosting_config(
+            self.boosting_keywords,
+            weight=keyword_boosting_weight,
+        )
+        self.keyword_boosting_weight = float(keyword_boosting_weight)
         self.frame_bytes = frame_bytes
         self._pb2_spec = pb2_module
         self._pb2_grpc_spec = pb2_grpc_module
@@ -393,6 +469,12 @@ class ClovaStreamingClient:
         config = {
             "transcription": {"language": self.language},
         }
+        config.update(
+            build_keyword_boosting_config(
+                self.boosting_keywords,
+                weight=self.keyword_boosting_weight,
+            )
+        )
         if self.semantic_epd:
             config["semanticEpd"] = self.semantic_epd
         yield self._pb2.NestRequest(

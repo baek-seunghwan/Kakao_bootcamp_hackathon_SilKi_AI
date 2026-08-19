@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
-from silki_ai.clova import ClovaEventKind, ClovaStreamingClient
+from silki_ai.clova import ClovaEventKind, ClovaStreamingClient, load_clova_keywords
 from silki_ai.config import Settings
 
 app = FastAPI(title="Silki CLOVA Speech Check", version="0.1.0")
@@ -67,6 +67,12 @@ async def clova_test_socket(websocket: WebSocket) -> None:
         secret_key=secret.get_secret_value(),
         target=settings.clova_grpc_target,
         language=settings.clova_language,
+        boosting_keywords=(
+            load_clova_keywords(settings.clova_keyword_file)
+            if settings.clova_keyword_boosting_enabled
+            else ()
+        ),
+        keyword_boosting_weight=settings.clova_keyword_weight,
         frame_bytes=settings.pcm_frame_bytes,
     )
 

@@ -30,6 +30,7 @@ Redis 기반 일회성 `jti` 소진은 의도적으로 P2에 남겨 두었습니
 silki_ai/                 FastAPI 애플리케이션 및 런타임 구성
   websocket_api.py        WSS 세션 오케스트레이션 및 이벤트 계약
   clova.py                CLOVA Speech gRPC 제공자 어댑터
+  resources/              코드에서 직접 적용하는 CLOVA 키워드 목록
   turn_manager.py         애플리케이션 소유 발화 확정 처리
   nlp.py                  STT-검색 의도 정규화 및 폴백
   recommendation.py       임베딩 및 후보 검색 오케스트레이션
@@ -53,12 +54,18 @@ tests/                    오프라인 단위 및 계약 테스트
 | --- | --- | --- |
 | CLOVA 스트리밍 Secret Key | `SILKI_AI_CLOVA_SECRET_KEY` | Naver Cloud CLOVA Speech Basic 장문 인식 도메인 |
 | CLOVA gRPC 대상 | `SILKI_AI_CLOVA_GRPC_TARGET` | 고정 기본값: `clovaspeech-gw.ncloud.com:50051` |
+| CLOVA 키워드 부스팅 | `SILKI_AI_CLOVA_KEYWORD_BOOSTING_ENABLED` | 기본값 `true`, 콘솔 대신 요청별 직접 부스팅 사용 |
+| CLOVA 키워드 가중치 | `SILKI_AI_CLOVA_KEYWORD_WEIGHT` | 기본값 및 허용 최댓값 `5` |
+| CLOVA 키워드 파일 | `SILKI_AI_CLOVA_KEYWORD_FILE` | 선택값, 미설정 시 패키지의 20개 메뉴 키워드 목록 사용 |
 | Gemini API 키 | `SILKI_AI_GEMINI_API_KEY` | Google AI Studio / Gemini API |
 | Spring JWT 검증 공개 키 | `SILKI_AI_JWT_PUBLIC_KEY` | 풀스택/Spring 팀 |
 | Spring-AI 간 공유 시크릿 | `SILKI_AI_INTERNAL_API_KEY` | Secret Manager로 생성 및 공유 |
 | PostgreSQL 연결 URL | `SILKI_AI_DATABASE_URL` | 클라우드/데이터베이스 팀 |
 
 CLOVA 스트리밍에는 CSR Client ID나 장문 인식 Invoke URL이 필요하지 않습니다.
+기본 키워드 목록은 `silki_ai/resources/clova_keywords.txt`에서 한 줄에 하나씩 관리하며,
+서버가 스트리밍 CONFIG 요청의 `keywordBoosting`에 직접 넣습니다. 직접 부스팅을 켜면
+콘솔에 저장된 도메인 키워드는 해당 요청에 함께 적용하지 않습니다.
 Spring 서명 개인 키는 Spring에만 남아 있어야 하며, AI에는 공개 검증 키만 전달됩니다.
 공개 임베딩 모델에는 Hugging Face 토큰이 필요하지 않습니다.
 
