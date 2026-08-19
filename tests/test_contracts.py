@@ -87,6 +87,7 @@ def test_gemini_schema_cannot_select_or_mutate_menu_and_cart() -> None:
         }
     )
     assert result.search_query == "차갑고 달지 않은 음료"
+    assert result.quantity == 1
     assert "search_query" in GeminiQuery.response_json_schema()["properties"]
 
     with pytest.raises(ValidationError):
@@ -98,6 +99,16 @@ def test_gemini_schema_cannot_select_or_mutate_menu_and_cart() -> None:
                 "cartAction": "add",
             }
         )
+
+    for invalid_quantity in (0, 100, "2", True):
+        with pytest.raises(ValidationError):
+            GeminiQuery.model_validate(
+                {
+                    "search_query": "아메리카노",
+                    "quantity": invalid_quantity,
+                    "attributes": {},
+                }
+            )
 
 
 @pytest.mark.parametrize(
@@ -181,6 +192,7 @@ def test_menu_candidates_include_interpretation_cart_version() -> None:
     payload = event.model_dump(mode="json", by_alias=True)
     assert payload["basedOnCartVersion"] == 12
     assert "cartVersion" not in payload
+    assert payload["quantity"] == 1
     assert payload["candidates"][0]["menuId"] == "decaf-1"
 
 

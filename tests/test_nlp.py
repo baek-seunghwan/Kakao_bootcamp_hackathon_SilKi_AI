@@ -34,6 +34,34 @@ def test_deterministic_fallback_extracts_core_korean_attributes() -> None:
     assert query.attributes.caffeine == "none"
 
 
+@pytest.mark.parametrize(
+    ("transcript", "expected_query", "expected_quantity"),
+    [
+        ("아이스 아메리카노 두 잔", "아이스 아메리카노", 2),
+        ("카페라떼 3개 주세요", "카페라떼 주세요", 3),
+        ("바닐라 라떼 한개요", "바닐라 라떼", 1),
+        ("아메리카노 2개", "아메리카노", 2),
+    ],
+)
+def test_deterministic_fallback_extracts_quantity(
+    transcript: str,
+    expected_query: str,
+    expected_quantity: int,
+) -> None:
+    query = deterministic_fallback(transcript)
+
+    assert query.search_query == expected_query
+    assert query.quantity == expected_quantity
+
+
+@pytest.mark.parametrize("transcript", ["아메리카노 2샷 추가", "아메리카노 샷 두 개 추가"])
+def test_option_count_is_not_mistaken_for_item_quantity(transcript: str) -> None:
+    query = deterministic_fallback(transcript)
+
+    assert query.search_query == transcript
+    assert query.quantity == 1
+
+
 def test_deterministic_fallback_separates_included_and_excluded_flavors() -> None:
     query = deterministic_fallback("초코는 빼고 고소한 라떼")
 
@@ -55,6 +83,7 @@ async def test_gemini_returns_only_valid_structured_query() -> None:
         SimpleNamespace(
             parsed={
                 "search_query": "카페인이 적은 커피",
+                "quantity": 2,
                 "attributes": {
                     "category": "coffee",
                     "temperature": None,
@@ -76,13 +105,14 @@ async def test_gemini_returns_only_valid_structured_query() -> None:
 
     assert result.degraded is False
     assert result.search_query == "카페인이 적은 커피"
+    assert result.quantity == 2
     assert result.attributes.caffeine == "low"
     assert models.calls[0]["model"] == "gemini-3.5-flash-lite"
     assert models.calls[0]["config"].response_schema is not None
     assert models.calls[0]["config"].response_json_schema is None
     provider_schema = models.calls[0]["config"].response_schema.model_json_schema()
     assert "search_query" in provider_schema["properties"]
-    assert provider_schema["required"] == ["search_query", "attributes"]
+    assert provider_schema["required"] == ["search_query", "quantity", "attributes"]
 
 
 @pytest.mark.asyncio
@@ -116,6 +146,7 @@ async def test_provider_or_schema_failure_uses_degraded_fallback(
 
     assert result.degraded is True
     assert result.search_query == "달달한 것"
+    assert result.quantity == 1
     assert result.attributes.sweetness == "high"
 
 

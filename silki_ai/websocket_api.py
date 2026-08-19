@@ -308,6 +308,7 @@ class VoiceSession:
                 "turn_id": _uuid(turn_id),
                 "based_on_cart_version": based_on_version,
                 "search_query": result.search_query,
+                "quantity": result.quantity,
                 "attributes": result.attributes,
                 "degraded": result.degraded,
             }

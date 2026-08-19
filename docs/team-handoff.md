@@ -17,7 +17,7 @@
 - TCP 50051의 CLOVA Speech 및 HTTPS의 Gemini로 나가는 통신을 허용합니다.
 - `jhgan/ko-sroberta-multitask`를 이미지에 포함하거나 Hugging Face 다운로드 이그레스를 허용하고 영구 모델 캐시를 연결합니다. 준비 상태 확인 뒤 느린 첫 요청 모델 다운로드가 발생하지 않도록 프로덕션에서 `SILKI_AI_EMBEDDING_PRELOAD=true`를 설정합니다.
 - 플랫폼 시크릿 매니저에서 CLOVA, Gemini, 내부 API, 데이터베이스, JWT 검증 시크릿을 주입합니다.
-- 프록시 유휴 타임아웃을 최대 음성 세션보다 길게 설정하고, 활성 소켓·단계별 지연 시간·제공자 장애·저하 폴백을 모니터링합니다.
+- ALB/프록시 유휴 타임아웃은 최소 180초로 설정합니다. 애플리케이션 기본 유휴 타임아웃 120초보다 길게 유지하고, 활성 소켓·단계별 지연 시간·제공자 장애·저하 폴백을 모니터링합니다.
 
 원시 오디오는 메모리에서 처리하며 저장하지 않습니다.
 
@@ -29,6 +29,7 @@
 - Spring에서 정수 `basedOnCartVersion`을 증가시키는 규칙
 - 권한 있는 메뉴 관계/열 매핑과 단조 증가하는 `sourceRevision`
 - 후보 필드: `menuId`, `name`, `description`, `score`, `matchedAttributes`
+- 발화 단위 `quantity`(1~99, 기본 1). 메뉴 옵션과 장바구니 반영은 FE/Spring에서 확인
 - 공통 오류 처리, 재시도 동작, 오래된 장바구니 UX
 - 재연결 동작: 항상 새 토큰/세션을 요청하고 최신 전체 장바구니 컨텍스트를 다시 전송
 
@@ -40,6 +41,7 @@
 - 일반 무음 1.5초 및 불완전한 발화에 대한 2.5초 임곗값
 - 결정론적 저하 폴백이 포함된 Gemini 구조화 쿼리 정제
 - 매장 격리 PostgreSQL/pgvector 상위 3개 후보
+- 강한 속성 필터가 0건이면 속성 없는 의미 검색을 한 번 재시도
 - 리비전 안전 Spring 트리거 재색인
 - Spring에서 후보 확인 및 권한 있는 장바구니/메뉴 재검증
 
@@ -51,3 +53,14 @@
 - 자동화된 임곗값/속성 가중치 조정 및 확장된 평가 데이터 세트
 - 수평 확장을 위한 공유 세션 메타데이터와 상세 대시보드
 - 폐기된 MySQL/Qdrant/주문 API 잔여 코드의 물리적 삭제
+
+## Spring 메뉴 원본 계약
+
+[`spring-menu-contract.sql`](spring-menu-contract.sql)을 Spring 소유 마이그레이션의 기준으로 사용합니다.
+기존 메뉴 테이블의 이름이나 열이 다르면 같은 열을 노출하는 `public.menus` 뷰를 만들거나
+`SILKI_AI_MENU_SOURCE_TABLE`을 호환 관계로 지정합니다. AI 계정에는 `SELECT`만 부여합니다.
+
+Spring/Hibernate에서 PostgreSQL `TEXT[]`를 직접 매핑할 때는 Hibernate 6의
+`@JdbcTypeCode(SqlTypes.ARRAY)` 같은 배열 매핑을 사용합니다. 어렵다면 Spring이 관리하는
+호환 뷰에서 `flavor_tags`를 `TEXT[]`로 변환해도 됩니다. 관리 화면의 선택지는 DDL과 동일한
+표준 값만 보내야 합니다.

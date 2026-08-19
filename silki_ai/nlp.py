@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from silki_ai.contracts import (
     Caffeine,
@@ -31,12 +31,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_INSTRUCTION = """
 당신은 한국어 키오스크 메뉴 검색어 정규화기다.
-최종 음성 인식 문장을 검색용 문장과 검색 속성으로만 변환하라.
+최종 음성 인식 문장을 검색용 문장, 주문 수량, 검색 속성으로만 변환하라.
 반환 객체는 제공된 JSON 스키마를 정확히 따라야 한다.
 temperature는 ice 또는 hot, sweetness는 low/medium/high, caffeine은
 none/low/normal 중 문장에 근거가 있는 값만 사용하라.
-메뉴를 선택하거나 menuId를 만들지 말고, 수량·주문 확정·장바구니 작업을
-판단하거나 반환하지 마라. 문장에 근거가 없는 속성은 null 또는 빈 배열로 둔다.
+수량 표현이 있으면 1~99 정수로 추출하고 search_query에서는 그 표현을 제거하라.
+수량 표현이 없으면 quantity는 1이다. 메뉴를 선택하거나 menuId를 만들지 말고,
+주문 확정·옵션 선택·장바구니 작업을 판단하거나 반환하지 마라.
+문장에 근거가 없는 속성은 null 또는 빈 배열로 둔다.
 """.strip()
 
 
@@ -57,6 +59,7 @@ class _GeminiResponseSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     search_query: str
+    quantity: int = Field(ge=1, le=99)
     attributes: _GeminiAttributesSchema
 
 
@@ -81,6 +84,10 @@ class QueryNormalizationResult:
     def attributes(self) -> SearchAttributes:
         return self.query.attributes
 
+    @property
+    def quantity(self) -> int:
+        return self.query.quantity
+
 
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("coffee", ("커피", "아메리카노", "라떼", "에스프레소", "카푸치노", "모카")),
@@ -101,6 +108,28 @@ _FLAVOR_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _EXCLUSION_SUFFIX = re.compile(r"(?:빼|제외|말고|싫|없|안\s*들)")
+
+_KOREAN_QUANTITIES = {
+    "한": 1,
+    "하나": 1,
+    "두": 2,
+    "둘": 2,
+    "세": 3,
+    "셋": 3,
+    "네": 4,
+    "넷": 4,
+    "다섯": 5,
+    "여섯": 6,
+    "일곱": 7,
+    "여덟": 8,
+    "아홉": 9,
+    "열": 10,
+}
+_QUANTITY_PATTERN = re.compile(
+    r"(?<!\d)(?P<number>\d{1,2}|하나|다섯|여섯|일곱|여덟|아홉|한|두|둘|세|셋|네|넷|열)"
+    r"\s*(?:개|잔|컵|병)(?:을|를|만|씩|이요|요)?(?=\s|$|[,.!?])"
+)
+_OPTION_QUANTITY_PREFIX = re.compile(r"(?:샷|시럽|펌프|휘핑|토핑)\s*$")
 
 
 def _contains_any(text: str, words: tuple[str, ...]) -> bool:
@@ -174,13 +203,39 @@ def extract_attributes(transcript: str) -> SearchAttributes:
     )
 
 
+def extract_quantity(transcript: str) -> tuple[int, str]:
+    """Return an explicit item count and a search phrase without that count.
+
+    Counter units keep quantities separate from menu terms such as ``2샷``.  If no
+    valid 1~99 quantity exists, the safe ordering default is one and the transcript
+    is left intact.
+    """
+
+    for match in _QUANTITY_PATTERN.finditer(transcript):
+        if _OPTION_QUANTITY_PREFIX.search(transcript[: match.start()]):
+            continue
+        token = match.group("number")
+        quantity = int(token) if token.isdigit() else _KOREAN_QUANTITIES[token]
+        if not 1 <= quantity <= 99:
+            continue
+        without_quantity = f"{transcript[: match.start()]} {transcript[match.end() :]}"
+        search_query = " ".join(without_quantity.split()).strip(" ,.!?")
+        return quantity, search_query or " ".join(transcript.split())
+    return 1, " ".join(transcript.split())
+
+
 def deterministic_fallback(transcript: str) -> GeminiQuery:
-    """Keep the original STT text and add only rule-supported attributes."""
+    """Extract safe local fields and retain only rule-supported attributes."""
 
     normalized = " ".join(transcript.strip().split())
     if not normalized:
         raise ValueError("a final STT transcript must not be blank")
-    return GeminiQuery(search_query=normalized, attributes=extract_attributes(normalized))
+    quantity, search_query = extract_quantity(normalized)
+    return GeminiQuery(
+        search_query=search_query,
+        quantity=quantity,
+        attributes=extract_attributes(normalized),
+    )
 
 
 # Stable public name used by offline prompt/evaluation tooling.

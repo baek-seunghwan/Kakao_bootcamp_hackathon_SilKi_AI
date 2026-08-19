@@ -17,7 +17,7 @@ React ── WSS /ai/ws ──> FastAPI ── gRPC ──> CLOVA Speech
 - 원시 PCM 스트리밍: 16 kHz, 모노, 부호 있는 16비트 리틀 엔디언.
 - 1.5초의 무음 구간과 불완전한 한국어 발화에 대한 최대 2.5초 대기 시간을 사용하는 애플리케이션 소유 턴 수명 주기.
 - 모든 비동기 이벤트에서 `sessionId`와 `turnId`를 분리해 사용.
-- Gemini `gemini-3.5-flash-lite`는 최종 STT를 `search_query`와 메뉴 속성으로만 정제합니다. 응답이 유효하지 않거나 느리거나 실패하면 결정론적 추출로 대체하고 `degraded=true`를 설정합니다.
+- Gemini `gemini-3.5-flash-lite`는 최종 STT를 `search_query`, `quantity`, 메뉴 속성으로만 정제합니다. 응답이 유효하지 않거나 느리거나 실패하면 결정론적 추출로 대체하고 `degraded=true`를 설정합니다.
 - 메뉴 이름, 설명, 카테고리, 태그를 대상으로 하는 매장 격리 pgvector 검색.
 - 권한 있는 메뉴 테이블에서 Spring이 트리거하는 리비전 안전 재색인.
 - `ai-ws` 대상을 갖는 짧은 수명의 Spring 서명 액세스 토큰.
@@ -38,7 +38,7 @@ silki_ai/                 FastAPI 애플리케이션 및 런타임 구성
 prompts/                  Gemini 쿼리 정제 프롬프트
 evals/                    결정론적 평가 데이터 및 실행기
 experiments/              비프로덕션 실험 작업 공간
-proto/                    공식 CLOVA 프로토콜 설정 안내
+proto/                    추적되는 공식 CLOVA 프로토콜과 생성 안내
 tests/                    오프라인 단위 및 계약 테스트
 ```
 
@@ -74,14 +74,14 @@ source .venv/bin/activate
 pip install -e '.[dev]'
 ```
 
-Naver Cloud 스트리밍 API 가이드에서 현재 공식 `nest.proto`를 복사해 `proto/nest.proto`에 배치한 뒤 클라이언트를 생성하세요.
+저장소에 포함된 공식 `proto/nest.proto`로 클라이언트를 생성하세요.
 
 ```bash
 python scripts/generate_clova_proto.py
 ```
 
-Docker 빌드는 의도적으로 `proto/nest.proto`를 요구하며 이미지 내부에서 Python 스텁을 생성합니다.
-따라서 새 클론은 공식 프로토콜 파일이 제공되기 전에는 빌드 시점에 즉시 실패합니다. 이는 런타임에서만 WebSocket이 실패하는 이미지를 만드는 일을 방지합니다.
+Docker 빌드도 같은 `proto/nest.proto`를 사용해 이미지 내부에서 Python 스텁을 생성합니다.
+따라서 로컬, CI, 배포 이미지가 동일한 CLOVA 계약을 사용합니다.
 
 임베딩 모델은 공개되어 있어 API 키가 필요하지 않습니다. 프로덕션에서는 캐시를 이미지에 포함하거나 Hugging Face 다운로드 이그레스/캐시를 허용하고 `SILKI_AI_EMBEDDING_PRELOAD=true`를 설정하세요.
 
@@ -100,6 +100,7 @@ Gemini 키가 없어도 서비스는 준비되지 않은 상태가 되지 않습
 
 - [WebSocket 및 재색인 계약](docs/api-contract.md)
 - [풀스택 및 클라우드 인수인계](docs/team-handoff.md)
+- [Spring 메뉴 원본 기준 DDL](docs/spring-menu-contract.sql)
 - [CLOVA proto 설정](proto/README.md)
 
 ## 검증

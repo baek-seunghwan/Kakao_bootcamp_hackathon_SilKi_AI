@@ -74,6 +74,7 @@ class GeminiQuery(ContractModel):
     """The complete, and intentionally limited, Gemini response schema."""
 
     search_query: TranscriptText
+    quantity: StrictInt = Field(default=1, ge=1, le=99)
     attributes: SearchAttributes
 
     @classmethod
@@ -179,6 +180,7 @@ class MenuCandidates(ContractModel):
     turn_id: UUID
     based_on_cart_version: CartVersion
     search_query: TranscriptText
+    quantity: StrictInt = Field(default=1, ge=1, le=99)
     attributes: SearchAttributes
     degraded: bool = False
     candidates: list[MenuCandidate] = Field(min_length=1, max_length=3)
@@ -190,6 +192,7 @@ class NoMatch(ContractModel):
     turn_id: UUID
     based_on_cart_version: CartVersion
     search_query: TranscriptText
+    quantity: StrictInt = Field(default=1, ge=1, le=99)
     attributes: SearchAttributes
     degraded: bool = False
     message: NonEmptyString = "조건에 맞는 메뉴를 찾지 못했습니다. 다시 말씀해 주세요."

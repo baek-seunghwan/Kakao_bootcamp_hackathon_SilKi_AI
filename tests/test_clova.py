@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from silki_ai.clova import (
+    _STOP,
     ClovaAudioFormatError,
+    ClovaEvent,
     ClovaEventKind,
     ClovaStreamingClient,
     TranscriptAssembler,
@@ -170,6 +172,38 @@ def test_transcript_assembler_uses_new_origin_after_flush() -> None:
     assert assembler.apply("첫 번째", 12) == "첫 번째"
     assembler.reset()
     assert assembler.apply("두 번째", 19) == "두 번째"
+
+
+def test_stream_client_requires_bounded_queues() -> None:
+    client = ClovaStreamingClient(
+        secret_key="test-secret",
+        request_queue_maxsize=1,
+        event_queue_maxsize=2,
+    )
+
+    assert client._requests.maxsize == 1
+    assert client._events.maxsize == 2
+
+    with pytest.raises(ValueError, match="queue sizes must be positive"):
+        ClovaStreamingClient(secret_key="test-secret", request_queue_maxsize=0)
+
+
+@pytest.mark.asyncio
+async def test_close_discards_full_queues_without_blocking() -> None:
+    client = ClovaStreamingClient(
+        secret_key="test-secret",
+        request_queue_maxsize=1,
+        event_queue_maxsize=1,
+    )
+    client._started = True
+    client._requests.put_nowait(object())
+    client._events.put_nowait(ClovaEvent(kind=ClovaEventKind.PARTIAL, text="대기 중"))
+
+    await client.close()
+
+    assert await client._requests.get() is _STOP
+    with pytest.raises(StopAsyncIteration):
+        await client.next_event()
 
 
 @pytest.mark.asyncio

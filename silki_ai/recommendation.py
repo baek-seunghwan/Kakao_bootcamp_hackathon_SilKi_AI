@@ -26,6 +26,7 @@ class MenuSearchStore(Protocol):
 @dataclass(frozen=True, slots=True)
 class RecommendationResult:
     search_query: str
+    quantity: int
     attributes: SearchAttributes
     degraded: bool
     candidates: tuple[MenuCandidate, ...]
@@ -63,9 +64,35 @@ class MenuRecommendationService:
             limit=self._top_k,
             score_threshold=self._score_threshold,
         )
+        if not candidates and _has_search_constraints(normalized.attributes):
+            candidates = await self._store.search(
+                store_id=store_id,
+                query_vector=query_vector,
+                # Positive preferences may be relaxed to keep the search useful,
+                # but a requested exclusion must never be removed.  In
+                # particular, returning a chocolate-tagged menu for "초코는
+                # 빼고" would contradict an explicit user constraint.
+                attributes=SearchAttributes(excluded_tags=normalized.attributes.excluded_tags),
+                limit=self._top_k,
+                score_threshold=self._score_threshold,
+            )
         return RecommendationResult(
             search_query=normalized.search_query,
+            quantity=normalized.quantity,
             attributes=normalized.attributes,
             degraded=normalized.degraded,
             candidates=tuple(candidates[: self._top_k]),
         )
+
+
+def _has_search_constraints(attributes: SearchAttributes) -> bool:
+    return any(
+        (
+            attributes.category,
+            attributes.temperature,
+            attributes.sweetness,
+            attributes.caffeine,
+            attributes.flavor_tags,
+            attributes.excluded_tags,
+        )
+    )

@@ -128,6 +128,7 @@ class FakeRecommendationService:
         assert transcript == "차갑고 안 단 음료"
         return RecommendationResult(
             search_query="차갑고 당도가 낮은 음료",
+            quantity=2,
             attributes=SearchAttributes(temperature="ice", sweetness="low"),
             degraded=False,
             candidates=(MenuCandidate(menu_id="menu-1", name="제로 아이스티", score=0.82),),
@@ -143,6 +144,7 @@ class ReorderingRecommendationService:
             menu_id = "second-menu"
         return RecommendationResult(
             search_query=transcript,
+            quantity=1,
             attributes=SearchAttributes(),
             degraded=False,
             candidates=(MenuCandidate(menu_id=menu_id, name=transcript, score=0.9),),

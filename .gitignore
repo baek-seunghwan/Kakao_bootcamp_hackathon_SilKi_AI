@@ -14,7 +14,5 @@ build/
 coverage.xml
 .coverage
 htmlcov/
-proto/nest.proto
 silki_ai/generated/nest_pb2.py
 silki_ai/generated/nest_pb2_grpc.py
-

@@ -3,7 +3,10 @@ FROM python:3.12-slim AS proto-builder
 ENV PIP_NO_CACHE_DIR=1
 WORKDIR /build
 
-RUN pip install "grpcio-tools>=1.74,<2"
+# Keep protoc's Python gencode on the same protobuf major as the runtime.
+# Installing grpcio-tools alone may resolve protobuf 7 even though pyproject
+# intentionally pins the application runtime to protobuf 6.
+RUN pip install "grpcio-tools>=1.74,<2" "protobuf>=6.31,<7"
 COPY proto/nest.proto ./proto/nest.proto
 COPY scripts/generate_clova_proto.py ./scripts/generate_clova_proto.py
 COPY silki_ai/generated/__init__.py ./silki_ai/generated/__init__.py

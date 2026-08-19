@@ -97,6 +97,24 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("vad_aggressiveness", mode="before")
+    @classmethod
+    def coerce_vad_aggressiveness(cls, value: object) -> object:
+        """Convert integer environment variables before validating the allowed range."""
+
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value)
+        return value
+
+    @field_validator("audio_frame_duration_ms")
+    @classmethod
+    def require_webrtcvad_compatible_frame_duration(cls, value: int) -> int:
+        """Reject frame lengths that make WebRTC VAD fail for every frame."""
+
+        if value not in {10, 20, 30}:
+            raise ValueError("audio_frame_duration_ms must be one of 10, 20, or 30 for WebRTC VAD")
+        return value
+
     @field_validator("jwt_algorithms")
     @classmethod
     def require_asymmetric_algorithms(cls, value: tuple[str, ...]) -> tuple[str, ...]:

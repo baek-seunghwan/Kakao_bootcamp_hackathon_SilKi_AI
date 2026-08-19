@@ -200,11 +200,15 @@ class ClovaStreamingClient:
         channel_factory: ChannelFactory | None = None,
         stub_factory: StubFactory | None = None,
         frame_bytes: int = 640,
+        request_queue_maxsize: int = 256,
+        event_queue_maxsize: int = 256,
     ) -> None:
         if not secret_key:
             raise ValueError("secret_key is required")
         if frame_bytes <= 0:
             raise ValueError("frame_bytes must be positive")
+        if request_queue_maxsize <= 0 or event_queue_maxsize <= 0:
+            raise ValueError("stream queue sizes must be positive")
         self.secret_key = secret_key
         self.target = target
         self.language = language
@@ -228,8 +232,13 @@ class ClovaStreamingClient:
 
         self._pb2: Any = None
         self._channel: Any = None
-        self._requests: asyncio.Queue[Any] = asyncio.Queue()
-        self._events: asyncio.Queue[ClovaEvent | object] = asyncio.Queue()
+        # Apply backpressure when either peer is slow.  Unbounded queues would
+        # otherwise let one session retain arbitrarily much PCM or transcript
+        # data while the gRPC server or WebSocket client is unavailable.
+        self._requests: asyncio.Queue[Any] = asyncio.Queue(maxsize=request_queue_maxsize)
+        self._events: asyncio.Queue[ClovaEvent | object] = asyncio.Queue(
+            maxsize=event_queue_maxsize
+        )
         self._pending_flushes: dict[int, asyncio.Future[ClovaEvent]] = {}
         self._response_task: asyncio.Task[None] | None = None
         self._assembler = TranscriptAssembler()
@@ -363,7 +372,7 @@ class ClovaStreamingClient:
             return
         self._closed = True
         if self._started:
-            await self._requests.put(_STOP)
+            self._replace_queue_with_stop(self._requests)
         if self._response_task is not None:
             try:
                 await asyncio.wait_for(self._response_task, timeout=2.0)
@@ -374,7 +383,7 @@ class ClovaStreamingClient:
             if not future.done():
                 future.set_exception(ClovaError("stream closed before flush completed"))
         self._pending_flushes.clear()
-        await self._events.put(_STOP)
+        self._replace_queue_with_stop(self._events)
         if self._channel is not None:
             close_result = self._channel.close()
             if inspect.isawaitable(close_result):
@@ -436,11 +445,22 @@ class ClovaStreamingClient:
 
     async def _fail_stream(self, message: str) -> None:
         self._started = False
-        await self._events.put(ClovaEvent(kind=ClovaEventKind.ERROR, error=message))
         for future in self._pending_flushes.values():
             if not future.done():
                 future.set_exception(ClovaError(message))
         self._pending_flushes.clear()
+        await self._events.put(ClovaEvent(kind=ClovaEventKind.ERROR, error=message))
+
+    @staticmethod
+    def _replace_queue_with_stop(queue: asyncio.Queue[Any]) -> None:
+        """Discard queued work during shutdown and wake its consumer immediately."""
+
+        while True:
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        queue.put_nowait(_STOP)
 
     def _data_request(self, chunk: bytes, *, seq_id: int, ep_flag: bool) -> Any:
         return self._pb2.NestRequest(
