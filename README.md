@@ -115,6 +115,14 @@ pytest
 ruff check .
 ```
 
+벡터의 숫자 배열 대신 저장 상태와 자연어 검색 결과를 사람이 읽을 수 있게 확인하려면
+RDS에 접근 가능한 EC2에서 다음 명령을 실행합니다. 이 도구는 `SELECT`만 수행합니다.
+
+```bash
+uv run python scripts/inspect_vector_db.py --store-id <매장ID>
+uv run python scripts/inspect_vector_db.py --store-id <매장ID> --query "달지 않은 차가운 커피"
+```
+
 명시적인 통합 환경을 구성하지 않는 한 테스트는 가짜 구현을 사용하며 CLOVA, Gemini 또는 PostgreSQL을 호출하지 않습니다.
 
 레거시 MySQL/Qdrant 주문, 소유자 및 장바구니 엔드포인트는 이 서비스에서 노출하지 않습니다.
