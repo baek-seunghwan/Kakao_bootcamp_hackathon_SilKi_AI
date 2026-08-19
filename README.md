@@ -137,7 +137,7 @@
     - RapidFuzz / FuzzyWuzzy
 - DB
     - MariaDB(RDS) + Vector DB(SaaS)
-        - 무난하다. mysql보다 자료 호환성이 적다. DB두곳  메뉴  id 동기화가 필요하다.ㅍ
+        - 무난하다. mysql보다 자료 호환성이 적다. DB두곳  메뉴  id 동기화가 필요하다.
     - MYSQL+Vector DB
         - 자료가 많고 무난하다. DB두곳  메뉴  id 동기화가 필요하다.
     - PostgreSQL+pgvector
