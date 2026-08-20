@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from silki_ai.contracts import (
     Caffeine,
@@ -45,7 +45,11 @@ none/low/normal 중 문장에 근거가 있는 값만 사용하라.
 class _GeminiAttributesSchema(BaseModel):
     """Provider-only snake_case schema; public contracts remain camelCase."""
 
-    model_config = ConfigDict(extra="forbid")
+    # Gemini's REST Schema message does not accept additionalProperties.
+    # Pydantic emits that keyword for extra="forbid" and google-genai 1.75
+    # serializes it as additional_properties, which the API rejects with 400.
+    # The raw response is still validated against strict GeminiQuery below.
+    model_config = ConfigDict(extra="ignore")
 
     category: str | None
     temperature: Temperature | None
@@ -56,7 +60,9 @@ class _GeminiAttributesSchema(BaseModel):
 
 
 class _GeminiResponseSchema(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # See _GeminiAttributesSchema: provider compatibility belongs here while
+    # strict response validation remains owned by GeminiQuery.
+    model_config = ConfigDict(extra="ignore")
 
     search_query: str
     quantity: int = Field(ge=1, le=99)
@@ -337,6 +343,11 @@ class GeminiQueryNormalizer:
     def _generation_config(self) -> Any:
         from google.genai import types
 
+        # Gemini rejects provider deadlines below ten seconds even though this
+        # application deliberately gives query refinement a much smaller latency
+        # budget.  Keep the real budget in the outer ``asyncio.timeout`` above and
+        # clamp only the SDK/HTTP deadline sent to the provider.
+        provider_timeout_ms = max(10_000, int(self._timeout_seconds * 1000))
         return types.GenerateContentConfig(
             system_instruction=self._system_instruction,
             temperature=0,
@@ -344,11 +355,19 @@ class GeminiQueryNormalizer:
             # Let the SDK translate the Pydantic model into Gemini's supported
             # schema subset instead of sending unsupported validation keywords.
             response_schema=_GeminiResponseSchema,
-            http_options=types.HttpOptions(timeout=int(self._timeout_seconds * 1000)),
+            http_options=types.HttpOptions(timeout=provider_timeout_ms),
         )
 
     @staticmethod
     def _parse_response(response: Any) -> GeminiQuery:
+        # Prefer the unmodified provider JSON.  A provider-only Pydantic model
+        # intentionally ignores extras so its generated schema stays compatible
+        # with Gemini; validating the raw text here ensures GeminiQuery's
+        # ``extra=\"forbid\"`` still rejects unexpected fields.
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text.strip():
+            return GeminiQuery.model_validate_json(text)
+
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, GeminiQuery):
             return parsed
@@ -357,13 +376,7 @@ class GeminiQueryNormalizer:
         if isinstance(parsed, Mapping):
             return GeminiQuery.model_validate(parsed)
 
-        text = getattr(response, "text", None)
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("Gemini returned no structured content")
-        try:
-            return GeminiQuery.model_validate_json(text)
-        except ValidationError:
-            raise
+        raise ValueError("Gemini returned no structured content")
 
     async def aclose(self) -> None:
         """Close an owned/injected provider client when it exposes an async close."""

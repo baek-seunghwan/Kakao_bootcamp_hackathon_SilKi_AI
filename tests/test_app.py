@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import struct
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -25,16 +26,40 @@ from silki_ai.contracts import (
 )
 from silki_ai.recommendation import RecommendationResult
 from silki_ai.security import AccessTokenVerifier
+from silki_ai.tts import SynthesizedAudio
+from silki_ai.websocket_api import clova_public_error_message
 
 SPEECH = struct.pack("<320h", *([2_000] * 320))
 SILENCE = b"\x00" * 640
+LOW_NOISE = struct.pack("<320h", *([100] * 320))
+
+
+@pytest.mark.parametrize(
+    ("provider_error", "expected"),
+    [
+        (
+            "StatusCode.UNAUTHENTICATED: Invalid authentication token",
+            "CLOVA Speech Secret Key가 올바르지 않거나 실시간 스트리밍 권한이 없습니다.",
+        ),
+        (
+            "RESOURCE_EXHAUSTED: No more slot",
+            "CLOVA Speech 동시 연결 한도가 찼습니다. 잠시 후 다시 시도해주세요.",
+        ),
+        ("connection reset", "CLOVA Speech 스트리밍 연결에 실패했습니다."),
+    ],
+)
+def test_clova_public_error_message(provider_error: str, expected: str) -> None:
+    assert clova_public_error_message(provider_error) == expected
 
 
 class FakeVerifier:
     def verify(self, token: str) -> SimpleNamespace:
         if token != "valid-token":
             raise ValueError("invalid token")
-        return SimpleNamespace(store_id="store-1")
+        return SimpleNamespace(
+            store_id="store-1",
+            order_session_id="order-session-1",
+        )
 
 
 class FakeVad:
@@ -48,11 +73,13 @@ class FakeSpeech:
         self.queue: asyncio.Queue[ClovaEvent | None] = asyncio.Queue()
         self.partial_sent = False
         self.closed = False
+        self.sent_frames: list[bytes] = []
 
     async def start(self) -> None:
         return None
 
     async def send_audio(self, frame: bytes) -> None:
+        self.sent_frames.append(frame)
         if any(frame) and not self.partial_sent:
             self.partial_sent = True
             await self.queue.put(
@@ -143,6 +170,60 @@ class FakeRecommendationService:
         )
 
 
+class AmericanoSpeech(FakeSpeech):
+    async def send_audio(self, frame: bytes) -> None:
+        self.sent_frames.append(frame)
+        if any(frame) and not self.partial_sent:
+            self.partial_sent = True
+            await self.queue.put(
+                ClovaEvent(
+                    kind=ClovaEventKind.PARTIAL,
+                    text="아메리카노",
+                    position=0,
+                    confidence=0.9,
+                    epd_type="gap",
+                )
+            )
+
+    async def flush(self, *, timeout_seconds: float) -> ClovaEvent:
+        assert timeout_seconds == 0.2
+        return ClovaEvent(
+            kind=ClovaEventKind.FLUSHED,
+            text="아메리카노",
+            seq_id=1,
+            endpoint=True,
+            is_final=True,
+        )
+
+
+class DialogRecommendationService:
+    async def recommend(self, *, store_id: str, transcript: str) -> RecommendationResult:
+        assert store_id == "store-1"
+        assert "아메리카노" in transcript
+        return RecommendationResult(
+            search_query="아메리카노",
+            quantity=1,
+            attributes=SearchAttributes(category="coffee"),
+            degraded=False,
+            candidates=(
+                MenuCandidate(menu_id="hot", name="따뜻한 아메리카노", score=0.86),
+                MenuCandidate(menu_id="ice", name="아이스 아메리카노", score=0.85),
+            ),
+        )
+
+
+class FakeTtsClient:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.texts: list[str] = []
+
+    async def synthesize(self, text: str) -> SynthesizedAudio:
+        self.texts.append(text)
+        if self.fail:
+            raise RuntimeError("GPU service unavailable")
+        return SynthesizedAudio(content=b"ID3-fake-audio", media_type="audio/mpeg")
+
+
 class ReorderingRecommendationService:
     async def recommend(self, *, store_id: str, transcript: str) -> RecommendationResult:
         if transcript.startswith("첫"):
@@ -180,6 +261,7 @@ class FakeContainer:
         self.speech = FakeSpeech()
         self.recommendation_service = FakeRecommendationService()
         self.reindex_service = FakeReindexService()
+        self.tts_client = None
         self.started = False
 
     async def start(self) -> None:
@@ -199,6 +281,13 @@ class FakeContainer:
 
     def create_vad(self) -> FakeVad:
         return FakeVad()
+
+
+class DialogContainer(FakeContainer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.speech = AmericanoSpeech()
+        self.recommendation_service = DialogRecommendationService()
 
 
 def _signing_key_pair(*, elliptic_curve: bool = False) -> tuple[str, str]:
@@ -283,6 +372,8 @@ def _receive_until(websocket, event_type: str) -> tuple[dict, list[dict]]:
 
 def test_spring_compatible_rs256_token_opens_websocket_session() -> None:
     private_key, public_key = _signing_key_pair()
+    order_session_id = str(uuid4())
+    store_id = str(uuid4())
     container = SpringTokenContainer(public_key)
     app = create_app(settings=container.settings, container=container)
 
@@ -291,7 +382,11 @@ def test_spring_compatible_rs256_token_opens_websocket_session() -> None:
             websocket.send_json(
                 {
                     "type": "session.start",
-                    "accessToken": _spring_access_token(private_key),
+                    "accessToken": _spring_access_token(
+                        private_key,
+                        sub=order_session_id,
+                        storeId=store_id,
+                    ),
                     "basedOnCartVersion": 0,
                     "cartItems": [],
                 }
@@ -305,6 +400,8 @@ def test_spring_compatible_rs256_token_opens_websocket_session() -> None:
             )
 
     assert ready["type"] == "session.ready"
+    assert ready["orderSessionId"] == order_session_id
+    assert ready["storeId"] == store_id
     assert container.speech_factory_calls == 1
 
 
@@ -398,6 +495,374 @@ def test_streaming_session_keeps_session_and_turn_correlation() -> None:
                 }
             )
 
+    assert container.speech.closed is True
+
+
+def test_dialog_v1_clarifies_choice_rejects_and_completes_on_new_cart_version() -> None:
+    container = DialogContainer()
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                    "capabilities": ["dialog.v1"],
+                }
+            )
+            ready = websocket.receive_json()
+            assert ready["capabilities"] == ["dialog.v1"]
+
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            clarification, _ = _receive_until(websocket, "dialog.clarification")
+            unavailable, _ = _receive_until(websocket, "tts.unavailable")
+
+            assert clarification["missingSlot"] == "temperature"
+            assert clarification["ttsExpected"] is False
+            assert unavailable["conversationId"] == clarification["conversationId"]
+            assert unavailable["dialogId"] == clarification["dialogId"]
+            assert unavailable["revision"] == clarification["revision"]
+            assert unavailable["purpose"] == "clarification"
+
+            ice = next(choice for choice in clarification["choices"] if choice["value"] == "ice")
+            # Audio received before dialog.listen must be dropped. If it opened a
+            # turn, turn.started would appear before the following proposal.
+            websocket.send_bytes(SPEECH)
+            websocket.send_json(
+                {
+                    "type": "dialog.choice",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": clarification["conversationId"],
+                    "dialogId": clarification["dialogId"],
+                    "revision": clarification["revision"],
+                    "choiceId": ice["id"],
+                    "value": ice["value"],
+                    "label": ice["label"],
+                }
+            )
+            proposal, seen = _receive_until(websocket, "dialog.proposal")
+            assert "turn.started" not in {event["type"] for event in seen}
+            assert proposal["menu"]["menuId"] == "ice"
+            assert proposal["resolvedOptions"] == [
+                {"groupCode": "TEMPERATURE", "valueCode": "ICE"}
+            ]
+            _receive_until(websocket, "tts.unavailable")
+
+            websocket.send_json(
+                {
+                    "type": "dialog.reject",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": proposal["conversationId"],
+                    "dialogId": proposal["dialogId"],
+                    "revision": proposal["revision"],
+                }
+            )
+            replay, _ = _receive_until(websocket, "dialog.clarification")
+            assert replay["missingSlot"] == "temperature"
+            assert replay["dialogId"] != clarification["dialogId"]
+            _receive_until(websocket, "tts.unavailable")
+
+            replay_ice = next(choice for choice in replay["choices"] if choice["value"] == "ice")
+            websocket.send_json(
+                {
+                    "type": "dialog.choice",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": replay["conversationId"],
+                    "dialogId": replay["dialogId"],
+                    "revision": replay["revision"],
+                    "choiceId": replay_ice["id"],
+                    "value": replay_ice["value"],
+                    "label": replay_ice["label"],
+                }
+            )
+            second_proposal, _ = _receive_until(websocket, "dialog.proposal")
+            _receive_until(websocket, "tts.unavailable")
+
+            # The same cart version is only context refresh, not confirmation.
+            websocket.send_json(
+                {
+                    "type": "cart.context",
+                    "sessionId": ready["sessionId"],
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                }
+            )
+            websocket.send_json(
+                {
+                    "type": "cart.context",
+                    "sessionId": ready["sessionId"],
+                    "basedOnCartVersion": 1,
+                    "cartItems": [{"menuId": "ice", "quantity": 1, "optionIds": []}],
+                }
+            )
+            completed, _ = _receive_until(websocket, "dialog.completed")
+            assert completed["conversationId"] == second_proposal["conversationId"]
+            assert completed["dialogId"] == second_proposal["dialogId"]
+
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+
+def test_dialog_v1_tts_audio_keeps_prompt_correlation() -> None:
+    container = DialogContainer()
+    container.tts_client = FakeTtsClient()
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                    "capabilities": ["dialog.v1"],
+                }
+            )
+            ready = websocket.receive_json()
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            clarification, _ = _receive_until(websocket, "dialog.clarification")
+            tts, _ = _receive_until(websocket, "tts.audio")
+
+            assert clarification["ttsExpected"] is True
+            assert tts["conversationId"] == clarification["conversationId"]
+            assert tts["dialogId"] == clarification["dialogId"]
+            assert tts["revision"] == clarification["revision"]
+            assert tts["purpose"] == "clarification"
+            assert base64.b64decode(tts["audioBase64"]) == b"ID3-fake-audio"
+
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+
+def test_positive_webrtcvad_noise_below_dbfs_floor_does_not_start_a_turn() -> None:
+    container = FakeContainer()
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                }
+            )
+            ready = websocket.receive_json()
+
+            # FakeVad deliberately says both frames are speech. The dBFS floor
+            # must reject the low-energy one, so only the loud frame starts the
+            # turn -- but the quiet frame is still replayed as pre-roll, because
+            # it is the onset of the very word being recognized.
+            websocket.send_bytes(LOW_NOISE)
+            websocket.send_bytes(SPEECH)
+            started, _ = _receive_until(websocket, "turn.started")
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+    assert started["type"] == "turn.started"
+    assert container.speech.sent_frames == [LOW_NOISE, SPEECH]
+
+
+def test_preroll_replays_only_the_configured_window_before_the_turn() -> None:
+    container = FakeContainer()
+    container.settings = Settings(
+        environment="test",
+        internal_api_key=SecretStr("internal-secret"),
+        clova_flush_timeout_seconds=0.2,
+        audio_preroll_ms=40,
+    )
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                }
+            )
+            ready = websocket.receive_json()
+
+            # Five quiet frames precede the speech, but a 40 ms window keeps
+            # only the two most recent ones.
+            websocket.send_bytes(LOW_NOISE * 5)
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+    assert container.speech.sent_frames == [LOW_NOISE, LOW_NOISE, SPEECH]
+
+
+def test_zero_preroll_sends_only_gated_audio() -> None:
+    container = FakeContainer()
+    container.settings = Settings(
+        environment="test",
+        internal_api_key=SecretStr("internal-secret"),
+        clova_flush_timeout_seconds=0.2,
+        audio_preroll_ms=0,
+    )
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                }
+            )
+            ready = websocket.receive_json()
+            websocket.send_bytes(LOW_NOISE * 5)
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+    assert container.speech.sent_frames == [SPEECH]
+
+
+def test_continuous_voiced_audio_finalizes_at_configured_max_duration() -> None:
+    container = FakeContainer()
+    container.settings = Settings(
+        environment="test",
+        internal_api_key=SecretStr("internal-secret"),
+        clova_flush_timeout_seconds=0.2,
+        turn_silence_seconds=0.02,
+        turn_incomplete_silence_seconds=0.04,
+        turn_max_seconds=0.06,
+    )
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                }
+            )
+            ready = websocket.receive_json()
+            websocket.send_bytes(SPEECH * 3)
+            final, _ = _receive_until(websocket, "turn.final")
+            candidates, _ = _receive_until(websocket, "menu.candidates")
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+    assert final["reason"] == "max_duration"
+    assert candidates["candidates"][0]["menuId"] == "menu-1"
+
+
+def test_stable_partial_finalizes_even_when_vad_stays_positive() -> None:
+    container = FakeContainer()
+    container.settings = Settings(
+        environment="test",
+        internal_api_key=SecretStr("internal-secret"),
+        clova_flush_timeout_seconds=0.2,
+        turn_silence_seconds=0.02,
+        turn_incomplete_silence_seconds=0.04,
+        turn_max_seconds=1.0,
+        turn_transcript_stable_seconds=0.06,
+    )
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                }
+            )
+            ready = websocket.receive_json()
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "stt.partial")
+
+            # Persistent voiced input simulates steady room noise that fools
+            # WebRTC VAD. The unchanged partial must end the turn before the
+            # one-second absolute maximum.
+            websocket.send_bytes(SPEECH * 3)
+            final, _ = _receive_until(websocket, "turn.final")
+            candidates, _ = _receive_until(websocket, "menu.candidates")
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+    assert final["reason"] == "transcript_stable_timeout"
+    assert candidates["candidates"][0]["menuId"] == "menu-1"
+
+
+def test_successful_recommendation_sends_non_streaming_tts_after_candidates() -> None:
+    container = FakeContainer()
+    tts_client = FakeTtsClient()
+    container.tts_client = tts_client
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 7,
+                    "cartItems": [],
+                }
+            )
+            ready = websocket.receive_json()
+            assert ready["orderSessionId"] == "order-session-1"
+            assert ready["storeId"] == "store-1"
+
+            websocket.send_bytes(SPEECH)
+            started, _ = _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            candidates, _ = _receive_until(websocket, "menu.candidates")
+            tts, events = _receive_until(websocket, "tts.audio")
+
+            assert candidates["turnId"] == started["turnId"]
+            assert events[-1]["type"] == "tts.audio"
+            assert tts["sessionId"] == ready["sessionId"]
+            assert tts["turnId"] == started["turnId"]
+            assert tts["mediaType"] == "audio/mpeg"
+            assert base64.b64decode(tts["audioBase64"]) == b"ID3-fake-audio"
+            assert tts_client.texts == ["제로 아이스티 2잔을 추천드려요. 주문에 담을까요?"]
+
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+
+def test_tts_failure_does_not_fail_recommendation_or_websocket_session() -> None:
+    container = FakeContainer()
+    tts_client = FakeTtsClient(fail=True)
+    container.tts_client = tts_client
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                }
+            )
+            ready = websocket.receive_json()
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            candidates, _ = _receive_until(websocket, "menu.candidates")
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+    assert candidates["candidates"][0]["menuId"] == "menu-1"
+    assert tts_client.texts
     assert container.speech.closed is True
 
 

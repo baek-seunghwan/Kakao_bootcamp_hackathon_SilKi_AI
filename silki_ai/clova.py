@@ -12,7 +12,9 @@ import asyncio
 import importlib
 import inspect
 import json
+import logging
 import math
+import re
 import sys
 import unicodedata
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -22,9 +24,20 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 CLOVA_MAX_KEYWORD_WEIGHT = 5.0
 CLOVA_MAX_BOOSTING_KEYWORDS = 1_000
+# NCP documents a 1,000-word hard limit but recommends staying at or below 500
+# words because recognition quality degrades beyond that.
+CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS = 500
 DEFAULT_CLOVA_KEYWORD_PATH = Path(__file__).resolve().parent / "resources" / "clova_keywords.txt"
+
+# A keyword-file section header such as ``# weight: 4`` starts a new boosting
+# group; every other ``#`` line is a comment.
+_WEIGHT_HEADER_PATTERN = re.compile(
+    r"^#\s*weight\s*:\s*(?P<weight>\d+(?:\.\d+)?)\s*$", re.IGNORECASE
+)
 
 
 class ClovaEventKind(StrEnum):
@@ -65,6 +78,29 @@ class ClovaAudioFormatError(ClovaError, ValueError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class ClovaKeywordGroup:
+    """One entry of CLOVA's ``keywordBoosting.boostings`` array.
+
+    ``weight=None`` means "no explicit weight": the caller's default weight
+    (``settings.clova_keyword_weight`` in the application) is applied when the
+    boosting configuration is built.
+    """
+
+    keywords: tuple[str, ...]
+    weight: float | None = None
+
+
+def _validate_keyword_weight(weight: float) -> float:
+    normalized_weight = float(weight)
+    valid_weight = (
+        math.isfinite(normalized_weight) and 0 <= normalized_weight <= CLOVA_MAX_KEYWORD_WEIGHT
+    )
+    if not valid_weight:
+        raise ValueError(f"CLOVA keyword weight must be between 0 and {CLOVA_MAX_KEYWORD_WEIGHT:g}")
+    return normalized_weight
+
+
 def normalize_clova_keywords(keywords: Iterable[str]) -> tuple[str, ...]:
     """Normalize and deduplicate direct CLOVA boosting words, preserving order."""
 
@@ -82,50 +118,132 @@ def normalize_clova_keywords(keywords: Iterable[str]) -> tuple[str, ...]:
         raise ValueError(
             f"CLOVA direct keyword boosting supports at most {CLOVA_MAX_BOOSTING_KEYWORDS} keywords"
         )
+    if len(normalized) > CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS:
+        logger.warning(
+            "CLOVA keyword boosting uses %d keywords; NCP recommends at most %d "
+            "because recognition quality degrades beyond that",
+            len(normalized),
+            CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS,
+        )
     return tuple(normalized)
 
 
-def load_clova_keywords(path: str | Path | None = None) -> tuple[str, ...]:
-    """Load one direct boosting keyword per line from the packaged or configured file."""
+def parse_clova_keyword_groups(lines: Iterable[str]) -> tuple[ClovaKeywordGroup, ...]:
+    """Split keyword-file lines into boosting groups on ``# weight: N`` headers.
+
+    Lines before the first header form a group without an explicit weight,
+    empty lines are skipped, and any other ``#`` line is a comment.
+    """
+
+    groups: list[ClovaKeywordGroup] = []
+    current_weight: float | None = None
+    current_keywords: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current_keywords
+        if current_keywords:
+            groups.append(
+                ClovaKeywordGroup(keywords=tuple(current_keywords), weight=current_weight)
+            )
+        current_keywords = []
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if header := _WEIGHT_HEADER_PATTERN.match(line):
+            _flush()
+            current_weight = _validate_keyword_weight(float(header.group("weight")))
+            continue
+        if not line or line.startswith("#"):
+            continue
+        current_keywords.append(line)
+    _flush()
+    return tuple(groups)
+
+
+def load_clova_keyword_groups(path: str | Path | None = None) -> tuple[ClovaKeywordGroup, ...]:
+    """Load weighted boosting groups from the packaged or configured keyword file."""
 
     keyword_path = Path(path) if path is not None else DEFAULT_CLOVA_KEYWORD_PATH
     try:
         lines = keyword_path.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         raise ClovaError(f"unable to load CLOVA keyword file: {keyword_path}") from exc
-    return normalize_clova_keywords(lines)
+    return parse_clova_keyword_groups(lines)
+
+
+def load_clova_keywords(path: str | Path | None = None) -> tuple[str, ...]:
+    """Load the flat normalized keyword list, ignoring group headers and comments."""
+
+    groups = load_clova_keyword_groups(path)
+    return normalize_clova_keywords(
+        keyword for group in groups for keyword in group.keywords
+    )
+
+
+BoostingKeywords = Iterable[str] | Iterable[ClovaKeywordGroup]
+
+
+def _coerce_keyword_groups(keywords: BoostingKeywords) -> tuple[ClovaKeywordGroup, ...]:
+    items = tuple(keywords)
+    if not items:
+        return ()
+    if all(isinstance(item, ClovaKeywordGroup) for item in items):
+        return items  # type: ignore[return-value]
+    if any(isinstance(item, ClovaKeywordGroup) for item in items):
+        raise TypeError("boosting keywords cannot mix plain strings with ClovaKeywordGroup")
+    return (ClovaKeywordGroup(keywords=tuple(str(item) for item in items)),)
 
 
 def build_keyword_boosting_config(
-    keywords: Iterable[str], *, weight: float = CLOVA_MAX_KEYWORD_WEIGHT
+    keywords: BoostingKeywords, *, weight: float = CLOVA_MAX_KEYWORD_WEIGHT
 ) -> dict[str, Any]:
-    """Build CLOVA's direct request-level keyword boosting configuration."""
+    """Build CLOVA's direct request-level keyword boosting configuration.
 
-    normalized_keywords = normalize_clova_keywords(keywords)
-    normalized_weight = float(weight)
-    valid_weight = (
-        math.isfinite(normalized_weight) and 0 <= normalized_weight <= CLOVA_MAX_KEYWORD_WEIGHT
-    )
-    if not valid_weight:
-        raise ValueError(f"CLOVA keyword weight must be between 0 and {CLOVA_MAX_KEYWORD_WEIGHT:g}")
-    if not normalized_keywords:
+    ``keywords`` is either a flat iterable of words (one boosting group) or an
+    iterable of :class:`ClovaKeywordGroup`, each serialized as one entry of the
+    ``boostings`` array. A group without an explicit weight uses ``weight``.
+    """
+
+    default_weight = _validate_keyword_weight(weight)
+    boostings: list[dict[str, Any]] = []
+    combined_keywords: list[str] = []
+    seen: set[str] = set()
+    for group in _coerce_keyword_groups(keywords):
+        group_weight = (
+            default_weight if group.weight is None else _validate_keyword_weight(group.weight)
+        )
+        # Deduplicate across groups as well: the first group that mentions a
+        # keyword owns it, so CLOVA never receives conflicting weights.
+        words = tuple(
+            keyword for keyword in normalize_clova_keywords(group.keywords) if keyword not in seen
+        )
+        if not words:
+            continue
+        seen.update(words)
+        combined_keywords.extend(words)
+        boostings.append({"words": ",".join(words), "weight": group_weight})
+    # Enforce the provider's total keyword limit (and the recommended-limit
+    # warning) across all groups combined, not only per group.
+    normalize_clova_keywords(combined_keywords)
+    if not boostings:
         return {}
     return {
         # Direct boostings and console/domain boostings cannot be used together.
         "useDomainBoostings": False,
-        "keywordBoosting": {
-            "boostings": [
-                {
-                    "words": ",".join(normalized_keywords),
-                    "weight": normalized_weight,
-                }
-            ]
-        },
+        "keywordBoosting": {"boostings": boostings},
     }
 
 
 class TranscriptAssembler:
-    """Apply CLOVA text fragments using their absolute character positions."""
+    """Apply CLOVA text payloads, whether they arrive as fragments or restatements.
+
+    NAVER documents ``position`` as an offset into the "full text" but does not
+    pin down whether a payload carries only the newest fragment or restates the
+    utterance so far, nor whether the offset resets after ``epFlag``. Rather
+    than betting on one reading, each payload is joined at the seam its offset
+    points to and any already-emitted prefix it repeats is dropped, so both
+    server behaviors converge on the same transcript.
+    """
 
     def __init__(self) -> None:
         self.text = ""
@@ -134,20 +252,36 @@ class TranscriptAssembler:
     def apply(self, text: str, position: int) -> str:
         if position < 0:
             raise ValueError("transcript position cannot be negative")
-        # NAVER documents position as an offset in the "full text" but does
-        # not guarantee whether it resets after epFlag. Treat the first offset
-        # after each flush as this application turn's origin so both server
-        # behaviors produce a turn-local transcript.
+        # The first offset after each flush is this turn's origin, so a server
+        # that keeps counting across turns still yields turn-local text.
         if self._position_origin is None:
             self._position_origin = position
+        if not text:
+            return self.text
+
         relative_position = max(0, position - self._position_origin)
-        if relative_position > len(self.text):
-            # A gap should not normally occur, but preserving the advertised
-            # position is safer than silently moving the segment.
-            self.text += " " * (relative_position - len(self.text))
-        self.text = (
-            self.text[:relative_position] + text + self.text[relative_position + len(text) :]
-        )
+        # Never invent characters the provider did not send: an offset past the
+        # text held so far means "append here", not "pad the gap with spaces".
+        seam = min(relative_position, len(self.text))
+        head = self.text[:seam]
+
+        if text.startswith(head):
+            # The payload restates everything up to the seam, so it already is
+            # the transcript. Replacing it also lets a corrected, shorter
+            # hypothesis shrink the text instead of stranding a stale tail.
+            self.text = text
+            return self.text
+
+        # Otherwise treat it as a fragment, minus any leading characters that
+        # were already emitted at the seam.
+        repeated = 0
+        for size in range(min(len(head), len(text)), 0, -1):
+            if head.endswith(text[:size]):
+                repeated = size
+                break
+        # Dropping the old tail is deliberate: the provider's newest payload
+        # defines everything from the seam onward.
+        self.text = head + text[repeated:]
         return self.text
 
     def reset(self) -> None:
@@ -261,7 +395,7 @@ class ClovaStreamingClient:
         target: str = "clovaspeech-gw.ncloud.com:50051",
         language: str = "ko",
         semantic_epd: Mapping[str, Any] | None = None,
-        boosting_keywords: Iterable[str] = (),
+        boosting_keywords: BoostingKeywords = (),
         keyword_boosting_weight: float = CLOVA_MAX_KEYWORD_WEIGHT,
         pb2_module: str | ModuleType | Any | None = None,
         pb2_grpc_module: str | ModuleType | Any | None = None,
@@ -292,11 +426,17 @@ class ClovaStreamingClient:
             if semantic_epd is None
             else semantic_epd
         )
-        self.boosting_keywords = normalize_clova_keywords(boosting_keywords)
-        # Validate the provider range at construction time instead of failing
+        # ``boosting_groups`` is the weighted form sent to CLOVA;
+        # ``boosting_keywords`` stays a flat deduplicated word tuple so callers
+        # and tests can inspect "which words are boosted" without unpacking.
+        self.boosting_groups = _coerce_keyword_groups(boosting_keywords)
+        self.boosting_keywords = normalize_clova_keywords(
+            keyword for group in self.boosting_groups for keyword in group.keywords
+        )
+        # Validate the provider ranges at construction time instead of failing
         # only after a live gRPC stream has opened.
         build_keyword_boosting_config(
-            self.boosting_keywords,
+            self.boosting_groups,
             weight=keyword_boosting_weight,
         )
         self.keyword_boosting_weight = float(keyword_boosting_weight)
@@ -471,7 +611,7 @@ class ClovaStreamingClient:
         }
         config.update(
             build_keyword_boosting_config(
-                self.boosting_keywords,
+                self.boosting_groups,
                 weight=self.keyword_boosting_weight,
             )
         )

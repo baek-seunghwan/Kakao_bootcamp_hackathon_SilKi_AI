@@ -18,6 +18,7 @@ def pcm_frame(amplitude: int, samples: int = 320) -> bytes:
 
 SPEECH = pcm_frame(2_000)
 SILENCE = pcm_frame(0)
+LOW_NOISE = pcm_frame(100)
 
 
 def manager(**kwargs: object) -> TurnManager:
@@ -104,3 +105,96 @@ def test_feed_audio_buffers_partial_frames_and_validates_direct_frames() -> None
 
     with pytest.raises(InvalidAudioFrame):
         turns.process_frame(b"short")
+
+
+def test_webrtcvad_positive_still_requires_configured_dbfs_energy_floor() -> None:
+    turns = manager(min_rms_dbfs=-45.0)
+
+    assert turns.rms_dbfs(LOW_NOISE) == pytest.approx(-50.31, abs=0.02)
+    assert turns.process_frame(LOW_NOISE, voiced=True) == []
+    assert turns.state is TurnState.IDLE
+
+    started = turns.process_frame(SPEECH, voiced=True)
+    assert turns.rms_dbfs(SPEECH) == pytest.approx(-24.29, abs=0.02)
+    assert started[0].type is TurnEventType.STARTED
+
+
+def test_max_turn_duration_finalizes_continuous_voiced_audio() -> None:
+    turns = manager(
+        silence_seconds=0.02,
+        incomplete_silence_seconds=0.04,
+        max_turn_seconds=0.06,
+    )
+
+    events = []
+    for _ in range(3):
+        events.extend(turns.process_frame(SPEECH, voiced=True))
+
+    assert events[-1].type is TurnEventType.FINALIZE
+    assert events[-1].reason == "max_duration"
+    assert turns.state is TurnState.FINALIZING
+    assert turns.active_ms == 60
+
+
+def test_stable_transcript_finalizes_even_when_noise_keeps_vad_voiced() -> None:
+    turns = manager(
+        silence_seconds=0.02,
+        incomplete_silence_seconds=0.04,
+        max_turn_seconds=1.0,
+        transcript_stable_seconds=0.06,
+    )
+    turns.process_frame(SPEECH, voiced=True)
+    turns.update_transcript("아이스 아메리카노 한 잔")
+
+    events = []
+    for _ in range(3):
+        # This deliberately remains acoustically voiced, as happens when
+        # steady room noise fools WebRTC VAD.
+        events.extend(turns.process_frame(SPEECH, voiced=True))
+
+    assert events[-1].type is TurnEventType.FINALIZE
+    assert events[-1].reason == "transcript_stable_timeout"
+    assert turns.transcript_stable_ms == 60
+    assert turns.active_ms < 1_000
+
+
+def test_only_distinct_transcript_updates_reset_stability_timeout() -> None:
+    turns = manager(
+        silence_seconds=0.02,
+        incomplete_silence_seconds=0.04,
+        max_turn_seconds=1.0,
+        transcript_stable_seconds=0.06,
+    )
+    turns.process_frame(SPEECH, voiced=True)
+    turns.update_transcript("아이스 아메리카노")
+    turns.process_frame(SPEECH, voiced=True)
+    turns.process_frame(SPEECH, voiced=True)
+
+    turns.update_transcript("아이스 아메리카노")
+    assert turns.transcript_stable_ms == 40
+
+    turns.update_transcript("아이스 아메리카노 한 잔")
+    assert turns.transcript_stable_ms == 0
+    assert turns.process_frame(SPEECH, voiced=True) == []
+    assert turns.process_frame(SPEECH, voiced=True) == []
+    events = turns.process_frame(SPEECH, voiced=True)
+
+    assert events[-1].reason == "transcript_stable_timeout"
+
+
+def test_transcript_stability_timeout_can_be_disabled() -> None:
+    turns = manager(
+        silence_seconds=0.02,
+        incomplete_silence_seconds=0.04,
+        max_turn_seconds=0.08,
+        transcript_stable_seconds=0,
+    )
+    turns.process_frame(SPEECH, voiced=True)
+    turns.update_transcript("길게 말하는 중")
+
+    assert turns.process_frame(SPEECH, voiced=True) == []
+    assert turns.process_frame(SPEECH, voiced=True) == []
+    events = turns.process_frame(SPEECH, voiced=True)
+
+    assert events[-1].reason == "max_duration"
+    assert turns.transcript_stable_ms == 0

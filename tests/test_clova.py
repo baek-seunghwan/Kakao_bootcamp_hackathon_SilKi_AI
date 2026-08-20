@@ -10,14 +10,18 @@ import pytest
 from silki_ai.clova import (
     _STOP,
     CLOVA_MAX_KEYWORD_WEIGHT,
+    CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS,
     ClovaAudioFormatError,
     ClovaEvent,
     ClovaEventKind,
+    ClovaKeywordGroup,
     ClovaStreamingClient,
     TranscriptAssembler,
     build_keyword_boosting_config,
+    load_clova_keyword_groups,
     load_clova_keywords,
     normalize_clova_keywords,
+    parse_clova_keyword_groups,
     parse_clova_response,
 )
 
@@ -171,6 +175,20 @@ def test_transcript_assembler_honors_absolute_position() -> None:
     assert assembler.apply("두잔", 3) == "커피 두잔"
 
 
+def test_transcript_assembler_does_not_duplicate_pad_or_strand_text() -> None:
+    duplicating = TranscriptAssembler()
+    for text, position in (("아", 0), ("아이스 아메", 1), ("메리칸", 7)):
+        duplicating.apply(text, position)
+    # Repeated prefixes ("아아이스", "아메메리칸") and invented spaces are gone.
+    assert duplicating.text == "아이스 아메리칸"
+
+    correcting = TranscriptAssembler()
+    correcting.apply("아이스 아메리카노 완전 좋은데 안 하나", 0)
+    correcting.apply("아이스 아메리카노 한잔", 0)
+    # A shorter corrected hypothesis replaces the stale tail instead of keeping it.
+    assert correcting.text == "아이스 아메리카노 한잔"
+
+
 def test_transcript_assembler_uses_new_origin_after_flush() -> None:
     assembler = TranscriptAssembler()
     assert assembler.apply("첫 번째", 12) == "첫 번째"
@@ -221,13 +239,118 @@ def test_keyword_boosting_rejects_provider_invalid_values() -> None:
         build_keyword_boosting_config(["라떼"], weight=5.1)
 
 
-def test_packaged_keyword_list_contains_clean_unique_20_menu_terms() -> None:
+def test_packaged_keyword_list_stays_within_recommended_limit() -> None:
     keywords = load_clova_keywords()
 
-    assert len(keywords) == 743
+    assert 0 < len(keywords) <= CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS
     assert len(set(keywords)) == len(keywords)
     assert "아이스 아메리카노" in keywords
     assert "아아" in keywords
+    # Spacing-only duplicate variants were collapsed to a single form.
+    assert not ({"두 개", "두개"} <= set(keywords))
+    assert not ({"아이스 초코", "아이스초코"} <= set(keywords))
+    # Generic high-frequency standard words are no longer boosted.
+    assert "주세요" not in keywords
+    assert "하나" not in keywords
+    assert "빼고" not in keywords
+    assert "그거" not in keywords
+
+
+def test_packaged_keyword_file_defines_weighted_groups() -> None:
+    groups = load_clova_keyword_groups()
+
+    assert [group.weight for group in groups] == [5.0, 4.0, 3.0]
+    weights_by_keyword = {
+        keyword: group.weight for group in groups for keyword in group.keywords
+    }
+    assert weights_by_keyword["아메리카노"] == 5.0
+    assert weights_by_keyword["아아"] == 4.0
+    assert weights_by_keyword["샷 추가"] == 3.0
+
+
+def test_parse_keyword_groups_honors_headers_comments_and_default_group() -> None:
+    groups = parse_clova_keyword_groups(
+        [
+            "# 일반 주석은 무시된다",
+            "기본 가중치 키워드",
+            "# weight: 5",
+            "유자차",
+            "",
+            "# WEIGHT: 3.5",
+            "샷 추가",
+        ]
+    )
+
+    assert groups == (
+        ClovaKeywordGroup(keywords=("기본 가중치 키워드",), weight=None),
+        ClovaKeywordGroup(keywords=("유자차",), weight=5.0),
+        ClovaKeywordGroup(keywords=("샷 추가",), weight=3.5),
+    )
+
+
+def test_parse_keyword_groups_rejects_out_of_range_header_weight() -> None:
+    with pytest.raises(ValueError, match="between 0 and 5"):
+        parse_clova_keyword_groups(["# weight: 6", "유자차"])
+
+
+def test_build_config_serializes_multiple_groups_with_default_fallback() -> None:
+    config = build_keyword_boosting_config(
+        [
+            ClovaKeywordGroup(keywords=("유자차", "아메리카노"), weight=5),
+            ClovaKeywordGroup(keywords=("아아", "유자차"), weight=4),
+            ClovaKeywordGroup(keywords=("샷 추가",)),
+        ],
+        weight=2,
+    )
+
+    assert config == {
+        "useDomainBoostings": False,
+        "keywordBoosting": {
+            "boostings": [
+                {"words": "유자차,아메리카노", "weight": 5.0},
+                # "유자차" already belongs to the first group, so it is not
+                # repeated with a conflicting weight.
+                {"words": "아아", "weight": 4.0},
+                # The headerless group falls back to the caller default.
+                {"words": "샷 추가", "weight": 2.0},
+            ]
+        },
+    }
+
+
+def test_build_config_rejects_mixed_strings_and_groups() -> None:
+    with pytest.raises(TypeError, match="cannot mix"):
+        build_keyword_boosting_config(["유자차", ClovaKeywordGroup(keywords=("아아",))])
+
+
+def test_build_config_with_only_empty_groups_is_empty() -> None:
+    assert build_keyword_boosting_config([ClovaKeywordGroup(keywords=("", "  "))]) == {}
+
+
+def test_normalize_warns_above_recommended_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    over_limit = [f"키워드{index}" for index in range(CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS + 1)]
+
+    with caplog.at_level("WARNING", logger="silki_ai.clova"):
+        keywords = normalize_clova_keywords(over_limit)
+
+    assert len(keywords) == CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS + 1
+    assert any(
+        "501" in record.getMessage() and "500" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_normalize_does_not_warn_at_recommended_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    at_limit = [f"키워드{index}" for index in range(CLOVA_RECOMMENDED_MAX_BOOSTING_KEYWORDS)]
+
+    with caplog.at_level("WARNING", logger="silki_ai.clova"):
+        normalize_clova_keywords(at_limit)
+
+    assert not caplog.records
 
 
 @pytest.mark.asyncio
@@ -317,6 +440,98 @@ async def test_stream_config_sends_direct_keyword_boosting() -> None:
     assert config["useDomainBoostings"] is False
     assert config["keywordBoosting"]["boostings"] == [
         {"words": "아이스 아메리카노,아아", "weight": 5.0}
+    ]
+    await client.close()
+
+
+def test_client_exposes_groups_and_flat_keywords() -> None:
+    client = ClovaStreamingClient(
+        secret_key="test-secret",
+        boosting_keywords=[
+            ClovaKeywordGroup(keywords=("아이스 아메리카노", "아아"), weight=5),
+            ClovaKeywordGroup(keywords=("아아", "샷 추가"), weight=3),
+        ],
+    )
+
+    assert client.boosting_groups[0].weight == 5.0
+    # Flat view stays a deduplicated tuple of plain words for callers that only
+    # need to know which words are boosted.
+    assert client.boosting_keywords == ("아이스 아메리카노", "아아", "샷 추가")
+
+
+def test_client_accepts_plain_string_keywords() -> None:
+    client = ClovaStreamingClient(
+        secret_key="test-secret",
+        boosting_keywords=["아이스 아메리카노", "아아", "아아"],
+    )
+
+    assert client.boosting_keywords == ("아이스 아메리카노", "아아")
+    assert client.boosting_groups == (
+        ClovaKeywordGroup(keywords=("아이스 아메리카노", "아아", "아아"), weight=None),
+    )
+
+
+def test_disabled_boosting_sends_no_keyword_fields() -> None:
+    client = ClovaStreamingClient(secret_key="test-secret", boosting_keywords=())
+
+    assert client.boosting_groups == ()
+    assert client.boosting_keywords == ()
+    assert build_keyword_boosting_config(client.boosting_groups) == {}
+
+
+@pytest.mark.asyncio
+async def test_stream_config_omits_boosting_when_disabled() -> None:
+    channel = FakeChannel()
+    stub = FakeStub()
+    client = ClovaStreamingClient(
+        secret_key="test-secret",
+        boosting_keywords=(),
+        pb2_module=PB2,
+        pb2_grpc_module=SimpleNamespace(),
+        channel_factory=lambda _target: channel,
+        stub_factory=lambda _channel: stub,
+    )
+
+    await client.start()
+    await client.send_audio(b"\x01\x00" * 320)
+    await client.next_event()
+    config = json.loads(stub.requests[0].config.config)
+
+    # Neither direct boosting nor the domain-boosting flag is sent, so CLOVA
+    # applies no keyword boosting at all.
+    assert "keywordBoosting" not in config
+    assert "useDomainBoostings" not in config
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_config_sends_multi_group_keyword_boosting() -> None:
+    channel = FakeChannel()
+    stub = FakeStub()
+    client = ClovaStreamingClient(
+        secret_key="test-secret",
+        boosting_keywords=[
+            ClovaKeywordGroup(keywords=("아이스 아메리카노",), weight=5),
+            ClovaKeywordGroup(keywords=("아아",), weight=4),
+            ClovaKeywordGroup(keywords=("샷 추가",)),
+        ],
+        keyword_boosting_weight=3,
+        pb2_module=PB2,
+        pb2_grpc_module=SimpleNamespace(),
+        channel_factory=lambda _target: channel,
+        stub_factory=lambda _channel: stub,
+    )
+
+    await client.start()
+    await client.send_audio(b"\x01\x00" * 320)
+    await client.next_event()
+    config = json.loads(stub.requests[0].config.config)
+
+    assert config["useDomainBoostings"] is False
+    assert config["keywordBoosting"]["boostings"] == [
+        {"words": "아이스 아메리카노", "weight": 5.0},
+        {"words": "아아", "weight": 4.0},
+        {"words": "샷 추가", "weight": 3.0},
     ]
     await client.close()
 

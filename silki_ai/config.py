@@ -11,6 +11,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -50,9 +51,23 @@ class Settings(BaseSettings):
     audio_byte_order: Literal["little"] = "little"
     audio_frame_duration_ms: int = Field(default=20, ge=10, le=100)
     vad_aggressiveness: Literal[0, 1, 2, 3] = 2
+    # WebRTC VAD alone can classify steady browser/room noise as speech.  Keep
+    # it as the primary speech detector, but require a small PCM energy floor
+    # expressed in dBFS (0 dBFS is full-scale PCM16; normal speech is negative).
+    vad_min_rms_dbfs: float = Field(default=-45.0, ge=-80.0, le=-10.0)
+    # The VAD/energy gate only turns positive once the utterance is already
+    # loud enough, so the onset -- in Korean typically an unvoiced stop or
+    # fricative well below the dBFS floor -- would never reach the recognizer.
+    # Keep this much audio from just before the gate opened and send it first.
+    audio_preroll_ms: int = Field(default=300, ge=0, le=2000)
 
     turn_silence_seconds: float = Field(default=1.5, gt=0)
     turn_incomplete_silence_seconds: float = Field(default=2.5, gt=0)
+    turn_max_seconds: float = Field(default=15.0, gt=0, le=60.0)
+    # If CLOVA has useful text but steady noise keeps VAD positive, finalize
+    # after the text has stopped changing for this much streamed-audio time.
+    # Set to 0 to disable; the absolute maximum turn duration always remains.
+    turn_transcript_stable_seconds: float = Field(default=3.0, ge=0, le=60.0)
     clova_flush_timeout_seconds: float = Field(default=2.0, gt=0)
 
     clova_grpc_target: str = "clovaspeech-gw.ncloud.com:50051"
@@ -66,6 +81,34 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_timeout_seconds: float = Field(default=3.0, gt=0)
+
+    # Fail closed when deployment configuration is absent. The local
+    # integration configurator explicitly selects ``edge`` for demos.
+    tts_provider: Literal["edge", "fish", "disabled"] = "disabled"
+    tts_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
+    tts_max_audio_bytes: int = Field(
+        default=5 * 1024 * 1024,
+        ge=1024,
+        le=8 * 1024 * 1024,
+    )
+    edge_tts_voice: str = Field(default="ko-KR-SunHiNeural", min_length=1, max_length=128)
+    edge_tts_rate: str = Field(default="-5%", pattern=r"^[+-]\d{1,3}%$")
+    edge_tts_volume: str = Field(default="+0%", pattern=r"^[+-]\d{1,3}%$")
+    edge_tts_pitch: str = Field(default="+0Hz", pattern=r"^[+-]\d{1,4}Hz$")
+
+    # Deprecated compatibility switch. If TTS_PROVIDER was not supplied,
+    # existing deployments with FISH_TTS_ENABLED=true continue to select Fish.
+    fish_tts_enabled: bool = False
+    fish_tts_base_url: str = ""
+    fish_tts_api_key: SecretStr | None = None
+    fish_tts_reference_id: str | None = Field(default=None, max_length=255)
+    fish_tts_format: Literal["wav", "mp3", "opus"] = "mp3"
+    fish_tts_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    fish_tts_max_audio_bytes: int = Field(
+        default=5 * 1024 * 1024,
+        ge=1024,
+        le=8 * 1024 * 1024,
+    )
 
     database_url: str = "postgresql://silki:silki@localhost:5432/silki"
     menu_source_table: str = "public.ai_menu_source"
@@ -96,10 +139,26 @@ class Settings(BaseSettings):
             return value.strip()
         return value
 
+    @field_validator("fish_tts_base_url", mode="before")
+    @classmethod
+    def strip_fish_tts_base_url(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().rstrip("/")
+        return value
+
+    @field_validator("edge_tts_voice", mode="before")
+    @classmethod
+    def strip_edge_tts_voice(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
     @field_validator(
         "clova_secret_key",
         "clova_keyword_file",
         "gemini_api_key",
+        "fish_tts_api_key",
+        "fish_tts_reference_id",
         "internal_api_key",
         mode="before",
     )
@@ -142,11 +201,51 @@ class Settings(BaseSettings):
                 "turn_incomplete_silence_seconds must be greater than or equal to "
                 "turn_silence_seconds"
             )
+        if self.turn_max_seconds < self.turn_incomplete_silence_seconds:
+            raise ValueError(
+                "turn_max_seconds must be greater than or equal to "
+                "turn_incomplete_silence_seconds"
+            )
         if self.websocket_idle_timeout_seconds <= self.session_start_timeout_seconds:
             raise ValueError(
                 "websocket_idle_timeout_seconds must exceed session_start_timeout_seconds"
             )
+        if self.fish_tts_base_url:
+            parsed = urlsplit(self.fish_tts_base_url)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    "fish_tts_base_url must be an HTTP(S) origin without credentials, "
+                    "query, or fragment"
+                )
+            if parsed.path.rstrip("/"):
+                raise ValueError("fish_tts_base_url must not contain a path")
+        if self.effective_tts_provider == "fish":
+            if not self.fish_tts_base_url:
+                raise ValueError("fish_tts_base_url is required when Fish Audio is selected")
+            if self.fish_tts_api_key is None:
+                raise ValueError("fish_tts_api_key is required when Fish Audio is selected")
         return self
+
+    @property
+    def effective_tts_provider(self) -> Literal["edge", "fish", "disabled"]:
+        """Resolve the new selector while preserving the legacy Fish flag."""
+
+        if self.fish_tts_enabled and "tts_provider" not in self.model_fields_set:
+            return "fish"
+        return self.tts_provider
+
+    @property
+    def preroll_frame_count(self) -> int:
+        """Frames of pre-gate audio to replay, truncated to whole frames."""
+
+        return self.audio_preroll_ms // self.audio_frame_duration_ms
 
     @property
     def pcm_frame_bytes(self) -> int:

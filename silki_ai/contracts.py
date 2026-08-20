@@ -38,9 +38,14 @@ CartVersion = Annotated[StrictInt, Field(ge=0)]
 AccessToken = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8192)
 ]
+AudioBase64 = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=4, max_length=11_200_000)
+]
 Temperature = Literal["ice", "hot"]
 Sweetness = Literal["low", "medium", "high"]
 Caffeine = Literal["none", "low", "normal"]
+DialogCapability = Literal["dialog.v1"]
+DialogPurpose = Literal["clarification", "proposal"]
 
 
 class ContractModel(BaseModel):
@@ -99,6 +104,12 @@ class SessionStart(ContractModel):
     access_token: AccessToken
     based_on_cart_version: CartVersion
     cart_items: list[CartItemContext] = Field(default_factory=list, max_length=200)
+    capabilities: list[DialogCapability] = Field(default_factory=list, max_length=1)
+
+    @field_validator("capabilities")
+    @classmethod
+    def deduplicate_capabilities(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(value))
 
 
 class CartContext(ContractModel):
@@ -114,8 +125,50 @@ class SessionEnd(ContractModel):
     reason: NonEmptyString | None = None
 
 
+class DialogListen(ContractModel):
+    type: Literal["dialog.listen"] = "dialog.listen"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+
+
+class DialogChoice(ContractModel):
+    type: Literal["dialog.choice"] = "dialog.choice"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+    choice_id: Identifier
+    value: NonEmptyString
+    label: NonEmptyString
+
+
+class DialogReject(ContractModel):
+    type: Literal["dialog.reject"] = "dialog.reject"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+
+
+class DialogReset(ContractModel):
+    type: Literal["dialog.reset"] = "dialog.reset"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+
+
 ClientControlMessage: TypeAlias = Annotated[
-    SessionStart | CartContext | SessionEnd, Field(discriminator="type")
+    SessionStart
+    | CartContext
+    | SessionEnd
+    | DialogListen
+    | DialogChoice
+    | DialogReject
+    | DialogReset,
+    Field(discriminator="type"),
 ]
 CLIENT_MESSAGE_ADAPTER = TypeAdapter(ClientControlMessage)
 
@@ -123,6 +176,8 @@ CLIENT_MESSAGE_ADAPTER = TypeAdapter(ClientControlMessage)
 class TurnEndReason(StrEnum):
     SILENCE = "silence"
     INCOMPLETE_TIMEOUT = "incomplete_timeout"
+    TRANSCRIPT_STABLE_TIMEOUT = "transcript_stable_timeout"
+    MAX_DURATION = "max_duration"
     SESSION_END = "session_end"
     CLOVA_FINAL = "clova_final"
 
@@ -136,12 +191,17 @@ class ErrorCode(StrEnum):
     GEMINI_DEGRADED = "gemini_degraded"
     NO_MATCH = "no_match"
     STALE_CART_CONTEXT = "stale_cart_context"
+    STALE_DIALOG = "stale_dialog"
+    DIALOG_NOT_READY = "dialog_not_ready"
     INTERNAL_ERROR = "internal_error"
 
 
 class SessionReady(ContractModel):
     type: Literal["session.ready"] = "session.ready"
     session_id: UUID
+    order_session_id: Identifier
+    store_id: Identifier
+    capabilities: list[DialogCapability] = Field(default_factory=list, max_length=1)
 
 
 class TurnStarted(ContractModel):
@@ -174,6 +234,64 @@ class MenuCandidate(ContractModel):
     matched_attributes: list[NonEmptyString] = Field(default_factory=list, max_length=30)
 
 
+class DialogChoiceItem(ContractModel):
+    id: Identifier
+    label: NonEmptyString
+    value: NonEmptyString
+
+
+class DialogAccumulatedSlots(ContractModel):
+    search_query: str = Field(default="", max_length=10_000)
+    quantity: StrictInt = Field(default=1, ge=1, le=20)
+    attributes: SearchAttributes
+
+
+class DialogClarification(ContractModel):
+    type: Literal["dialog.clarification"] = "dialog.clarification"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+    turn_id: UUID
+    based_on_cart_version: CartVersion
+    text: NonEmptyString
+    missing_slot: NonEmptyString
+    choices: list[DialogChoiceItem] = Field(default_factory=list, max_length=10)
+    accumulated_slots: DialogAccumulatedSlots
+    tts_expected: bool
+
+
+class ResolvedOption(ContractModel):
+    group_code: NonEmptyString
+    value_code: NonEmptyString
+
+
+class DialogProposal(ContractModel):
+    type: Literal["dialog.proposal"] = "dialog.proposal"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+    turn_id: UUID
+    based_on_cart_version: CartVersion
+    text: NonEmptyString
+    menu: MenuCandidate
+    quantity: StrictInt = Field(default=1, ge=1, le=20)
+    attributes: SearchAttributes
+    resolved_options: list[ResolvedOption] = Field(default_factory=list, max_length=30)
+    degraded: bool = False
+    tts_expected: bool
+
+
+class DialogCompleted(ContractModel):
+    type: Literal["dialog.completed"] = "dialog.completed"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+    text: NonEmptyString = "장바구니에 담았습니다."
+
+
 class MenuCandidates(ContractModel):
     type: Literal["menu.candidates"] = "menu.candidates"
     session_id: UUID
@@ -198,6 +316,34 @@ class NoMatch(ContractModel):
     message: NonEmptyString = "조건에 맞는 메뉴를 찾지 못했습니다. 다시 말씀해 주세요."
 
 
+class TtsAudio(ContractModel):
+    """One complete non-streaming TTS result, encoded for a JSON WebSocket frame."""
+
+    type: Literal["tts.audio"] = "tts.audio"
+    session_id: UUID
+    turn_id: UUID
+    media_type: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+    ]
+    audio_base64: AudioBase64
+    text: NonEmptyString
+    conversation_id: UUID | None = None
+    dialog_id: UUID | None = None
+    revision: StrictInt | None = Field(default=None, ge=0)
+    purpose: DialogPurpose | None = None
+
+
+class TtsUnavailable(ContractModel):
+    type: Literal["tts.unavailable"] = "tts.unavailable"
+    session_id: UUID
+    turn_id: UUID | None = None
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+    purpose: DialogPurpose
+    text: NonEmptyString
+
+
 class ErrorMessage(ContractModel):
     type: Literal["error"] = "error"
     session_id: UUID | None = None
@@ -208,7 +354,18 @@ class ErrorMessage(ContractModel):
 
 
 ServerMessage: TypeAlias = Annotated[
-    SessionReady | TurnStarted | SttPartial | TurnFinal | MenuCandidates | NoMatch | ErrorMessage,
+    SessionReady
+    | TurnStarted
+    | SttPartial
+    | TurnFinal
+    | MenuCandidates
+    | NoMatch
+    | DialogClarification
+    | DialogProposal
+    | DialogCompleted
+    | TtsAudio
+    | TtsUnavailable
+    | ErrorMessage,
     Field(discriminator="type"),
 ]
 SERVER_MESSAGE_ADAPTER = TypeAdapter(ServerMessage)

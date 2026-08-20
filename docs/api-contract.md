@@ -20,8 +20,19 @@ Spring은 `RS256`으로만 서명하고 `sub`, `storeId`, `aud`, `iss`, `iat`, `
 ```
 
 FastAPI는 `alg=RS256`, `iss=silki-be`, 단일 `aud=ai-ws`, 서명, 필수 claim, 만료와 최대
-수명을 검증하고 토큰의 `storeId`를 연결에 바인딩한 뒤 새 `sessionId`를 생성하여
-`session.ready`로 응답합니다. 인증 실패 시 `authentication_failed`를 전송하고 4401로 닫으며,
+수명을 검증하고 토큰의 `sub=orderSessionId`와 `storeId`를 연결에 바인딩한 뒤 새 `sessionId`를
+생성합니다. 클라이언트는 다음 응답의 두 claim 값을 현재 주문 세션과 비교해야 합니다.
+
+```json
+{
+  "type": "session.ready",
+  "sessionId": "<AI 연결 UUID>",
+  "orderSessionId": "<JWT sub>",
+  "storeId": "<JWT storeId>"
+}
+```
+
+인증 실패 시 `authentication_failed`를 전송하고 4401로 닫으며,
 검증 전에는 CLOVA 스트림을 만들지 않습니다. 재연결할 때는 새 토큰과 새 WebSocket을 사용해야 합니다.
 Spring은 서명 개인 키를 보관하고 AI에는 RSA 공개 검증 키만 전달합니다.
 Redis 기반 일회성 `jti` 소진은 P2입니다.
@@ -41,7 +52,11 @@ Redis 기반 일회성 `jti` 소진은 P2입니다.
 느린 응답이 이후 턴에 연결될 수 없습니다.
 
 `semanticEpd`는 CLOVA가 전사 세그먼트를 생성하도록 돕는 역할만 합니다. 확정 처리는 FastAPI의 Turn Manager가 담당합니다.
+WebRTC VAD가 음성으로 판정하고 PCM16 RMS가 설정된 dBFS 임곗값 이상일 때만 음성 프레임으로 취급합니다.
 일반적으로 1.5초의 무음 후 확정하며, 최신 전사문이 불완전해 보일 때는 최대 2.5초 후에 확정합니다.
+잡음이 계속 음성으로 판정되더라도 비어 있지 않은 STT 문장이 기본 3초 동안 달라지지 않으면
+`reason=transcript_stable_timeout`으로 확정합니다. 이 안전장치는 `SILKI_AI_TURN_TRANSCRIPT_STABLE_SECONDS=0`으로 끌 수 있습니다.
+지속적인 배경음 때문에 무음 구간이 생기지 않아도 기본 15초의 최대 발화 시간에 도달하면 강제로 확정합니다.
 `turn.final`을 내보내기 전에 0이 아닌 `seqId`와 `epFlag=true`로 CLOVA를 플러시합니다.
 
 후보 응답:
@@ -77,6 +92,24 @@ Redis 기반 일회성 `jti` 소진은 P2입니다.
 
 `quantity`는 발화에서 추출한 메뉴 수량이며, 명시되지 않으면 1입니다. 옵션 수량이나 샷 수가 아닙니다.
 UI는 `basedOnCartVersion`을 현재 권한 있는 버전과 비교하고, Spring 장바구니 API를 호출하기 전에 사용자에게 후보와 수량 확인을 받아야 합니다.
+
+Fish Audio가 설정된 경우 AI는 `menu.candidates`를 먼저 보낸 다음, 첫 후보에 대한 짧은
+한국어 안내를 비스트리밍으로 생성해 하나의 JSON 이벤트로 보냅니다.
+
+```json
+{
+  "type": "tts.audio",
+  "sessionId": "...",
+  "turnId": "...",
+  "mediaType": "audio/mpeg",
+  "audioBase64": "SUQzLi4u",
+  "text": "아이스티 제로 2잔을 추천드려요. 주문에 담을까요?"
+}
+```
+
+클라이언트는 `audioBase64`를 디코딩한 Blob을 `mediaType`으로 재생합니다. TTS는 후보와 같은
+`turnId`로 연결되며, Fish Audio 시간 초과·HTTP 오류·빈 응답·용량 초과가 발생해도 후보 응답과
+WebSocket 세션은 유지됩니다. 현재는 TTS 실패 전용 WebSocket 오류를 보내지 않습니다.
 
 장바구니 업데이트가 확정된 후에는 새로운 전체 컨텍스트를 전송합니다.
 

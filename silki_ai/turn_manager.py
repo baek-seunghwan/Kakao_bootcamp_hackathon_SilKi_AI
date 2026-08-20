@@ -96,7 +96,9 @@ class TurnManager:
         frame_duration_ms: int = 20,
         silence_seconds: float = 1.5,
         incomplete_silence_seconds: float = 2.5,
-        speech_rms_threshold: float = 500.0,
+        max_turn_seconds: float = 15.0,
+        transcript_stable_seconds: float = 3.0,
+        min_rms_dbfs: float = -45.0,
         completion_detector: CompletionDetector = default_completion_detector,
         turn_id_factory: TurnIdFactory | None = None,
     ) -> None:
@@ -109,8 +111,12 @@ class TurnManager:
             raise ValueError("frame_duration_ms must produce a whole number of samples")
         if not 0 < silence_seconds <= incomplete_silence_seconds:
             raise ValueError("silence thresholds must satisfy 0 < normal <= incomplete")
-        if speech_rms_threshold < 0:
-            raise ValueError("speech_rms_threshold cannot be negative")
+        if max_turn_seconds < incomplete_silence_seconds:
+            raise ValueError("max turn duration must be at least the incomplete silence timeout")
+        if transcript_stable_seconds < 0:
+            raise ValueError("transcript stability timeout must be disabled with 0 or positive")
+        if not -80.0 <= min_rms_dbfs <= -10.0:
+            raise ValueError("min_rms_dbfs must be between -80 and -10")
 
         self.sample_rate_hz = sample_rate_hz
         self.channels = channels
@@ -122,7 +128,13 @@ class TurnManager:
         self.incomplete_frame_limit = math.ceil(
             incomplete_silence_seconds * 1000 / frame_duration_ms
         )
-        self.speech_rms_threshold = speech_rms_threshold
+        self.max_turn_frame_limit = math.ceil(max_turn_seconds * 1000 / frame_duration_ms)
+        self.transcript_stable_frame_limit = (
+            math.ceil(transcript_stable_seconds * 1000 / frame_duration_ms)
+            if transcript_stable_seconds > 0
+            else None
+        )
+        self.min_rms_dbfs = min_rms_dbfs
         self.completion_detector = completion_detector
         self._turn_id_factory = turn_id_factory or (lambda: str(uuid.uuid4()))
 
@@ -131,6 +143,8 @@ class TurnManager:
         self.transcript = ""
         self._completion_override: bool | None = None
         self._silence_frames = 0
+        self._active_frames = 0
+        self._transcript_stable_frames = 0
         self._chunk_buffer = bytearray()
 
     @property
@@ -143,6 +157,31 @@ class TurnManager:
     def silence_ms(self) -> int:
         return self._silence_frames * self.frame_duration_ms
 
+    @property
+    def active_ms(self) -> int:
+        return self._active_frames * self.frame_duration_ms
+
+    @property
+    def transcript_stable_ms(self) -> int:
+        """Audio time elapsed since the latest distinct non-empty STT text."""
+
+        return self._transcript_stable_frames * self.frame_duration_ms
+
+    def rms_dbfs(self, pcm_frame: bytes) -> float:
+        """Return PCM16 RMS energy in dBFS, using ``-inf`` for digital silence."""
+
+        if len(pcm_frame) != self.frame_bytes:
+            raise InvalidAudioFrame(
+                f"expected {self.frame_bytes} bytes ({self.frame_duration_ms} ms), "
+                f"received {len(pcm_frame)}"
+            )
+        samples = struct.unpack(f"<{self.samples_per_frame}h", pcm_frame)
+        mean_square = sum(sample * sample for sample in samples) / len(samples)
+        if mean_square == 0:
+            return -math.inf
+        rms = math.sqrt(mean_square)
+        return 20.0 * math.log10(rms / 32768.0)
+
     def update_transcript(self, text: str, *, is_complete: bool | None = None) -> None:
         """Store the latest assembled STT text without changing turn state.
 
@@ -151,7 +190,12 @@ class TurnManager:
         :meth:`force_finalize` merely because CLOVA emitted a result.
         """
 
-        self.transcript = text.strip()
+        normalized = text.strip()
+        if normalized != self.transcript:
+            # CLOVA can repeat the same partial. Only a genuinely extended or
+            # corrected transcript proves that the user is still speaking.
+            self._transcript_stable_frames = 0
+        self.transcript = normalized
         self._completion_override = is_complete
 
     def on_stt_result(
@@ -174,7 +218,12 @@ class TurnManager:
                 f"expected {self.frame_bytes} bytes ({self.frame_duration_ms} ms), "
                 f"received {len(pcm_frame)}"
             )
-        speech = self._is_voiced(pcm_frame) if voiced is None else voiced
+        # A positive WebRTC VAD decision is necessary but not sufficient. In
+        # browsers, AGC and steady room noise can keep WebRTC VAD active for
+        # minutes. Requiring an independently configurable dBFS energy floor
+        # prevents that noise from continuously resetting the silence timer.
+        energy_voiced = self.rms_dbfs(pcm_frame) >= self.min_rms_dbfs
+        speech = energy_voiced if voiced is None else voiced and energy_voiced
         events: list[TurnEvent] = []
 
         if self.state is TurnState.FINALIZING:
@@ -190,14 +239,21 @@ class TurnManager:
                 self.state = TurnState.SPEAKING
                 self._silence_frames = 0
                 events.append(self._event(TurnEventType.SPEECH_RESUMED, reason="voice_activity"))
+            self._active_frames += 1
+            if self._active_frames >= self.max_turn_frame_limit:
+                events.append(self._request_finalize("max_duration"))
+            elif self._advance_transcript_stability():
+                events.append(self._request_finalize("transcript_stable_timeout"))
             return events
 
         if self.state is TurnState.SPEAKING:
             self.state = TurnState.WAITING
             self._silence_frames = 1
+            self._active_frames += 1
             events.append(self._event(TurnEventType.WAITING, reason="silence"))
         elif self.state is TurnState.WAITING:
             self._silence_frames += 1
+            self._active_frames += 1
         else:
             return events
 
@@ -210,6 +266,10 @@ class TurnManager:
             events.append(self._request_finalize("silence"))
         elif self._silence_frames >= self.incomplete_frame_limit:
             events.append(self._request_finalize("incomplete_timeout"))
+        elif self._active_frames >= self.max_turn_frame_limit:
+            events.append(self._request_finalize("max_duration"))
+        elif self._advance_transcript_stability():
+            events.append(self._request_finalize("transcript_stable_timeout"))
         return events
 
     def feed_audio(self, pcm_chunk: bytes) -> list[TurnEvent]:
@@ -243,6 +303,8 @@ class TurnManager:
         self.transcript = ""
         self._completion_override = None
         self._silence_frames = 0
+        self._active_frames = 0
+        self._transcript_stable_frames = 0
         return TurnEvent(TurnEventType.COMPLETED, completed_id, self.state, "stt_flushed")
 
     def reset(self) -> None:
@@ -251,6 +313,8 @@ class TurnManager:
         self.transcript = ""
         self._completion_override = None
         self._silence_frames = 0
+        self._active_frames = 0
+        self._transcript_stable_frames = 0
         self._chunk_buffer.clear()
 
     def _start_turn(self) -> None:
@@ -259,6 +323,8 @@ class TurnManager:
         self.transcript = ""
         self._completion_override = None
         self._silence_frames = 0
+        self._active_frames = 0
+        self._transcript_stable_frames = 0
 
     def _request_finalize(self, reason: str) -> TurnEvent:
         self.state = TurnState.FINALIZING
@@ -269,7 +335,19 @@ class TurnManager:
             raise RuntimeError("turn event requires an active turn")
         return TurnEvent(event_type, self.current_turn_id, self.state, reason)
 
+    def _advance_transcript_stability(self) -> bool:
+        """Return true once useful STT text has stopped changing long enough.
+
+        This is a trailing safety valve for rooms where steady noise keeps
+        WebRTC VAD positive. It is deliberately based on audio-frame time, not
+        wall-clock scheduling, and is disabled when the configured value is 0.
+        """
+
+        if self.transcript_stable_frame_limit is None or not self.transcript:
+            self._transcript_stable_frames = 0
+            return False
+        self._transcript_stable_frames += 1
+        return self._transcript_stable_frames >= self.transcript_stable_frame_limit
+
     def _is_voiced(self, pcm_frame: bytes) -> bool:
-        samples = struct.unpack(f"<{self.samples_per_frame}h", pcm_frame)
-        mean_square = sum(sample * sample for sample in samples) / len(samples)
-        return math.sqrt(mean_square) >= self.speech_rms_threshold
+        return self.rms_dbfs(pcm_frame) >= self.min_rms_dbfs

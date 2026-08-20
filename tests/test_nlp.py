@@ -4,7 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from silki_ai.nlp import GeminiQueryNormalizer, deterministic_fallback
+from silki_ai.nlp import (
+    GeminiQueryNormalizer,
+    _GeminiResponseSchema,
+    deterministic_fallback,
+)
 
 
 class FakeModels:
@@ -22,6 +26,14 @@ class FakeModels:
 
 def fake_client(models: FakeModels) -> SimpleNamespace:
     return SimpleNamespace(aio=SimpleNamespace(models=models))
+
+
+def schema_keys(value: object) -> set[str]:
+    if isinstance(value, dict):
+        return set(value) | {key for child in value.values() for key in schema_keys(child)}
+    if isinstance(value, list):
+        return {key for child in value for key in schema_keys(child)}
+    return set()
 
 
 def test_deterministic_fallback_extracts_core_korean_attributes() -> None:
@@ -122,9 +134,74 @@ async def test_gemini_returns_only_valid_structured_query() -> None:
     assert models.calls[0]["model"] == "gemini-3.5-flash-lite"
     assert models.calls[0]["config"].response_schema is not None
     assert models.calls[0]["config"].response_json_schema is None
+    assert models.calls[0]["config"].http_options.timeout == 10_000
     provider_schema = models.calls[0]["config"].response_schema.model_json_schema()
     assert "search_query" in provider_schema["properties"]
     assert provider_schema["required"] == ["search_query", "quantity", "attributes"]
+    assert "additionalProperties" not in schema_keys(provider_schema)
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_deadline_never_drops_below_ten_seconds() -> None:
+    models = FakeModels(error=TimeoutError("provider should fall back"))
+    normalizer = GeminiQueryNormalizer(
+        api_key=None,
+        client=fake_client(models),
+        timeout_seconds=3.0,
+    )
+
+    result = await normalizer.normalize("아메리카노")
+
+    assert result.degraded is True
+    assert models.calls[0]["config"].http_options.timeout == 10_000
+
+    longer = GeminiQueryNormalizer(
+        api_key=None,
+        client=fake_client(FakeModels(error=TimeoutError())),
+        timeout_seconds=12.5,
+    )
+    await longer.normalize("아메리카노")
+    assert longer._generation_config().http_options.timeout == 12_500
+
+
+@pytest.mark.asyncio
+async def test_raw_provider_json_is_strictly_revalidated_after_compatible_schema() -> None:
+    # The provider model must ignore extras to avoid emitting Gemini's unsupported
+    # additionalProperties keyword.  The SDK may therefore expose a sanitized
+    # ``parsed`` model; the application must validate the original response text.
+    provider_parsed = _GeminiResponseSchema.model_validate(
+        {
+            "search_query": "아메리카노",
+            "quantity": 1,
+            "attributes": {
+                "category": "coffee",
+                "temperature": None,
+                "sweetness": None,
+                "caffeine": "normal",
+                "flavor_tags": [],
+                "excluded_tags": [],
+            },
+            "menu_id": "provider-must-not-select",
+        }
+    )
+    response = SimpleNamespace(
+        parsed=provider_parsed,
+        text=(
+            '{"search_query":"아메리카노","quantity":1,'
+            '"attributes":{"category":"coffee","temperature":null,'
+            '"sweetness":null,"caffeine":"normal","flavor_tags":[],'
+            '"excluded_tags":[]},"menu_id":"provider-must-not-select"}'
+        ),
+    )
+    normalizer = GeminiQueryNormalizer(
+        api_key=None,
+        client=fake_client(FakeModels(response=response)),
+    )
+
+    result = await normalizer.normalize("아메리카노")
+
+    assert result.degraded is True
+    assert result.search_query == "아메리카노"
 
 
 @pytest.mark.asyncio

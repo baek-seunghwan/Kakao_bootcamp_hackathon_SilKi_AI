@@ -6,7 +6,8 @@ Silki AI는 실시간 한국어 음성 전사와 시맨틱 메뉴 추천을 제�
 React ── WSS /ai/ws ──> FastAPI ── gRPC ──> CLOVA Speech
                               │
                               ├──> Gemini 쿼리 정제
-                              └──> 문장 임베딩 ──> PostgreSQL + pgvector
+                              ├──> 문장 임베딩 ──> PostgreSQL + pgvector
+                              └──> TTS ──> edge-tts (local) / Fish S2 Pro (production)
 ```
 
 메뉴, 장바구니, 가격, 판매 가능 여부 및 주문에 관한 단일 진실 공급원은 계속 Spring Boot입니다.
@@ -15,12 +16,17 @@ React ── WSS /ai/ws ──> FastAPI ── gRPC ──> CLOVA Speech
 ## P1 동작
 
 - 원시 PCM 스트리밍: 16 kHz, 모노, 부호 있는 16비트 리틀 엔디언.
-- 1.5초의 무음 구간과 불완전한 한국어 발화에 대한 최대 2.5초 대기 시간을 사용하는 애플리케이션 소유 턴 수명 주기.
+- WebRTC VAD와 설정 가능한 PCM dBFS 에너지 임곗값을 함께 사용하는 잡음 내성 발화 감지.
+- 1.5초의 무음 구간, 불완전한 한국어 발화에 대한 최대 2.5초 대기 시간, STT 문장 3초 정체 및 15초 최대 발화 안전장치를 사용하는 애플리케이션 소유 턴 수명 주기.
 - 모든 비동기 이벤트에서 `sessionId`와 `turnId`를 분리해 사용.
 - Gemini `gemini-3.5-flash-lite`는 최종 STT를 `search_query`, `quantity`, 메뉴 속성으로만 정제합니다. 응답이 유효하지 않거나 느리거나 실패하면 결정론적 추출로 대체하고 `degraded=true`를 설정합니다.
 - 메뉴 이름, 설명, 카테고리, 태그를 대상으로 하는 매장 격리 pgvector 검색.
 - 권한 있는 메뉴 테이블에서 Spring이 트리거하는 리비전 안전 재색인.
 - `RS256`, `iss=silki-be`, `aud=ai-ws`로 고정된 짧은 수명의 Spring 서명 액세스 토큰.
+- 토큰의 `sub=orderSessionId`와 `storeId`를 WebSocket 세션에 함께 바인딩하고
+  `session.ready`에서 클라이언트가 확인할 수 있도록 반환.
+- 메뉴 후보를 먼저 반환한 뒤 선택한 비스트리밍 TTS 공급자의 음성을 `tts.audio`로 전달.
+  TTS 실패는 기록만 하고 STT/추천/WebSocket 세션을 실패시키지 않음.
 
 Redis 기반 일회성 `jti` 소진은 의도적으로 P2에 남겨 두었습니다.
 
@@ -35,6 +41,7 @@ silki_ai/                 FastAPI 애플리케이션 및 런타임 구성
   nlp.py                  STT-검색 의도 정규화 및 폴백
   recommendation.py       임베딩 및 후보 검색 오케스트레이션
   pgvector_store.py       매장 격리 pgvector 검색
+  tts.py                  edge-tts와 사설 Fish Audio 공급자 어댑터
   reindex.py              Spring 트리거 메뉴 임베딩 동기화
 prompts/                  Gemini 쿼리 정제 프롬프트
 evals/                    결정론적 평가 데이터 및 실행기
@@ -55,8 +62,12 @@ tests/                    오프라인 단위 및 계약 테스트
 | CLOVA 스트리밍 Secret Key | `SILKI_AI_CLOVA_SECRET_KEY` | Naver Cloud CLOVA Speech Basic 장문 인식 도메인 |
 | CLOVA gRPC 대상 | `SILKI_AI_CLOVA_GRPC_TARGET` | 고정 기본값: `clovaspeech-gw.ncloud.com:50051` |
 | CLOVA 키워드 부스팅 | `SILKI_AI_CLOVA_KEYWORD_BOOSTING_ENABLED` | 기본값 `true`, 콘솔 대신 요청별 직접 부스팅 사용 |
-| CLOVA 키워드 가중치 | `SILKI_AI_CLOVA_KEYWORD_WEIGHT` | 기본값 및 허용 최댓값 `5` |
-| CLOVA 키워드 파일 | `SILKI_AI_CLOVA_KEYWORD_FILE` | 선택값, 미설정 시 패키지의 20개 메뉴 키워드 목록 사용 |
+| CLOVA 키워드 가중치 | `SILKI_AI_CLOVA_KEYWORD_WEIGHT` | `# weight: N` 헤더가 없는 그룹의 기본값 `5`; 허용 범위 `0`~`5` |
+| CLOVA 키워드 파일 | `SILKI_AI_CLOVA_KEYWORD_FILE` | 선택값, 미설정 시 패키지의 208개 가중치 그룹 목록 사용 |
+| VAD 최소 입력 레벨 | `SILKI_AI_VAD_MIN_RMS_DBFS` | 기본 `-45`; 허용 범위 `-80`~`-10` dBFS. 높일수록 잡음을 더 강하게 무시 |
+| 발화 앞부분 보존 시간 | `SILKI_AI_AUDIO_PREROLL_MS` | 기본 `300`ms; VAD/dBFS 게이트가 열리기 직전 오디오를 이만큼 보관했다가 CLOVA에 먼저 흘려보내 첫 음절이 잘리지 않게 합니다. `0`은 비활성화 |
+| STT 정체 확정 시간 | `SILKI_AI_TURN_TRANSCRIPT_STABLE_SECONDS` | 기본 `3`초; 잡음으로 VAD가 계속 켜져도 마지막으로 달라진 STT가 이 시간 동안 유지되면 확정, `0`은 비활성화 |
+| 최대 발화 시간 | `SILKI_AI_TURN_MAX_SECONDS` | 기본 `15`초; 지속적인 배경음에도 턴을 끝내는 안전장치 |
 | Gemini API 키 | `SILKI_AI_GEMINI_API_KEY` | Google AI Studio / Gemini API |
 | Spring JWT 검증 공개 키 | `SILKI_AI_JWT_PUBLIC_KEY` | 풀스택/Spring 팀 |
 | JWT 알고리즘/발급자/대상 | `SILKI_AI_JWT_ALGORITHMS`, `SILKI_AI_JWT_ISSUER`, `SILKI_AI_JWT_AUDIENCE` | 각각 `["RS256"]`, `silki-be`, `ai-ws` 고정 |
@@ -64,11 +75,24 @@ tests/                    오프라인 단위 및 계약 테스트
 | Spring-AI 간 공유 시크릿 | `SILKI_AI_INTERNAL_API_KEY` | Secret Manager로 생성 및 공유 |
 | PostgreSQL 연결 URL | `SILKI_AI_DATABASE_URL` | 클라우드/데이터베이스 팀 |
 | Spring 메뉴 호환 뷰 | `SILKI_AI_MENU_SOURCE_TABLE` | `public.ai_menu_source` |
+| TTS 공급자 | `SILKI_AI_TTS_PROVIDER` | `edge`, `fish`, `disabled`; 코드 기본 `disabled`, 로컬 통합 스크립트는 `edge`를 명시 |
+| edge-tts 음성 | `SILKI_AI_EDGE_TTS_VOICE` | 기본 `ko-KR-SunHiNeural`; 로컬/데모용 서드파티 온라인 TTS |
+| edge-tts 속도 | `SILKI_AI_EDGE_TTS_RATE` | 기본 `-5%` |
+| edge-tts 제한 | `SILKI_AI_TTS_TIMEOUT_SECONDS`, `SILKI_AI_TTS_MAX_AUDIO_BYTES` | 전체 요청 5초, 최대 5 MiB |
+| Fish Audio 구형 사용 여부 | `SILKI_AI_FISH_TTS_ENABLED` | 호환성 전용; 새 설정에서는 `SILKI_AI_TTS_PROVIDER=fish` 사용 |
+| Fish Audio 사설 origin | `SILKI_AI_FISH_TTS_BASE_URL` | 예: `http://10.0.2.15:8080` (`/v1/tts` 제외) |
+| Fish Audio API Key | `SILKI_AI_FISH_TTS_API_KEY` | Secrets Manager/SSM에서 주입, 소스·이미지에 저장 금지 |
+| Fish Audio 참조 음성 | `SILKI_AI_FISH_TTS_REFERENCE_ID` | 선택값; S2 Pro 모델 선택값이 아니라 저장된 화자 ID |
+| Fish Audio 포맷/제한 | `SILKI_AI_FISH_TTS_FORMAT`, `SILKI_AI_FISH_TTS_TIMEOUT_SECONDS`, `SILKI_AI_FISH_TTS_MAX_AUDIO_BYTES` | 기본 `mp3`, 20초, 5 MiB |
 
 CLOVA 스트리밍에는 CSR Client ID나 장문 인식 Invoke URL이 필요하지 않습니다.
-기본 키워드 목록은 `silki_ai/resources/clova_keywords.txt`에서 한 줄에 하나씩 관리하며,
-서버가 스트리밍 CONFIG 요청의 `keywordBoosting`에 직접 넣습니다. 직접 부스팅을 켜면
-콘솔에 저장된 도메인 키워드는 해당 요청에 함께 적용하지 않습니다.
+기본 키워드 목록은 `silki_ai/resources/clova_keywords.txt`에서 한 줄에 하나씩 관리합니다.
+`# weight: N` 헤더로 여러 부스팅 그룹을 만들 수 있으며 패키지 파일은 메뉴 고유명사 `5`,
+사투리·축약어 `4`, 옵션·수량 표현 `3`의 208개 단어로 구성됩니다. 헤더가 없는 그룹에는
+`SILKI_AI_CLOVA_KEYWORD_WEIGHT`를 사용합니다. 서버는 이 그룹들을 스트리밍 CONFIG 요청의
+`keywordBoosting.boostings` 배열에 직접 넣습니다. 직접 부스팅을 켜면
+`useDomainBoostings=false`이므로 콘솔에 저장된 도메인 키워드는 함께 적용하지 않습니다.
+1,000개를 넘으면 시작에 실패하며 500개를 넘으면 인식 저하 가능성을 경고합니다.
 Spring 서명 개인 키는 Spring에만 남아 있어야 하며, AI에는 공개 검증 키만 전달됩니다.
 AI는 RSA 2048비트 이상의 공개 키만 허용하고 `sub`, `storeId`, `aud`, `iss`, `iat`, `exp`,
 `jti`를 모두 검증합니다. 브라우저용 대칭 키나 HS256/ES256 폴백은 없습니다.
@@ -114,6 +138,8 @@ uvicorn silki_ai.app:app --reload
 CLOVA Secret Key, 생성된 CLOVA 프로토콜 스텁 및 내부 재색인 자격 증명이 필요합니다.
 `/health/ready`는 메뉴 뷰를 `menuSourceRelation`, AI 소유 테이블을 `databaseSchema`로 구분해 보고합니다.
 Gemini 키가 없어도 서비스는 준비되지 않은 상태가 되지 않습니다. 결정론적 `degraded=true` 경로는 의도된 가용성 폴백이기 때문입니다.
+TTS는 선택적/저하 허용 경로이므로 공급자 장애는 `/health/ready`나 추천 성공을 막지 않으며,
+대화형 모달에는 `tts.unavailable`과 읽을 텍스트가 대신 전달됩니다.
 
 ## 연동
 
@@ -121,6 +147,7 @@ Gemini 키가 없어도 서비스는 준비되지 않은 상태가 되지 않습
 - [풀스택 및 클라우드 인수인계](docs/team-handoff.md)
 - [Spring 메뉴 호환 뷰 검증 SQL](docs/spring-menu-contract.sql)
 - [CLOVA proto 설정](proto/README.md)
+- [Fish Audio S2 Pro AWS 배포](docs/fish-audio-aws.md)
 
 ## 검증
 

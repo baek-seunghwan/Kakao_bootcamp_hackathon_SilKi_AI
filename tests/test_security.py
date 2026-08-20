@@ -127,6 +127,21 @@ def test_rejects_multi_audience_and_overlong_token_lifetime() -> None:
         verifier.verify(overlong)
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"sub": "not-an-order-session-uuid"},
+        {"storeId": "not-a-store-uuid"},
+    ],
+)
+def test_rejects_non_uuid_session_binding_claims(overrides: dict[str, object]) -> None:
+    private_key, public_key = _pem_pair("RS256")
+    token = jwt.encode(_claims(**overrides), private_key, algorithm="RS256")
+
+    with pytest.raises(TokenValidationError):
+        AccessTokenVerifier(public_key).verify(token)
+
+
 def test_rejects_algorithm_confusion_and_non_rs256_configuration() -> None:
     _, public_key = _pem_pair("RS256")
     symmetric_token = jwt.encode(

@@ -5,14 +5,40 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import SecretStr, ValidationError
 
+from silki_ai.clova import build_keyword_boosting_config
 from silki_ai.config import Settings
 from silki_ai.container import ApplicationContainer
+from silki_ai.tts import EdgeTtsClient, FishSpeechTtsClient
 
 
 def test_settings_coerces_vad_aggressiveness_from_environment_string() -> None:
     settings = Settings(_env_file=None, vad_aggressiveness="2")
 
     assert settings.vad_aggressiveness == 2
+
+
+def test_settings_validate_vad_dbfs_floor_and_max_turn_duration() -> None:
+    settings = Settings(
+        _env_file=None,
+        vad_min_rms_dbfs=-42.5,
+        turn_max_seconds=12,
+        turn_transcript_stable_seconds=3.5,
+    )
+
+    assert settings.vad_min_rms_dbfs == -42.5
+    assert settings.turn_max_seconds == 12
+    assert settings.turn_transcript_stable_seconds == 3.5
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, vad_min_rms_dbfs=-5)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, turn_transcript_stable_seconds=-0.1)
+    with pytest.raises(ValidationError, match="turn_max_seconds"):
+        Settings(
+            _env_file=None,
+            turn_incomplete_silence_seconds=2.5,
+            turn_max_seconds=2,
+        )
 
 
 def test_settings_use_spring_integration_security_and_menu_defaults() -> None:
@@ -23,6 +49,32 @@ def test_settings_use_spring_integration_security_and_menu_defaults() -> None:
     assert settings.jwt_issuer == "silki-be"
     assert settings.jwt_max_ttl_seconds == 180
     assert settings.menu_source_table == "public.ai_menu_source"
+
+
+def test_tts_defaults_to_disabled_and_can_select_edge_for_local_use() -> None:
+    edge_settings = Settings(_env_file=None, tts_provider="edge")
+    edge_container = ApplicationContainer(edge_settings)
+
+    disabled_settings = Settings(_env_file=None)
+    disabled_container = ApplicationContainer(disabled_settings)
+
+    assert edge_settings.effective_tts_provider == "edge"
+    assert isinstance(edge_container.tts_client, EdgeTtsClient)
+    assert disabled_settings.effective_tts_provider == "disabled"
+    assert disabled_container.tts_client is None
+
+
+def test_container_selects_fish_with_new_provider_setting() -> None:
+    settings = Settings(
+        _env_file=None,
+        tts_provider="fish",
+        fish_tts_base_url="http://10.0.2.15:8080",
+        fish_tts_api_key=SecretStr("secret"),
+    )
+    container = ApplicationContainer(settings)
+
+    assert settings.effective_tts_provider == "fish"
+    assert isinstance(container.tts_client, FishSpeechTtsClient)
 
 
 @pytest.mark.parametrize("algorithms", [["ES256"], ["RS256", "ES256"], ["HS256"]])
@@ -109,6 +161,17 @@ def test_container_loads_code_side_keywords_at_weight_five(tmp_path) -> None:
     speech = container.create_speech_client()
 
     assert speech.boosting_keywords == ("아이스 아메리카노", "아아")
+    assert build_keyword_boosting_config(
+        speech.boosting_groups,
+        weight=speech.keyword_boosting_weight,
+    ) == {
+        "useDomainBoostings": False,
+        "keywordBoosting": {
+            "boostings": [
+                {"words": "아이스 아메리카노,아아", "weight": 5.0},
+            ]
+        },
+    }
     assert speech.keyword_boosting_weight == 5.0
 
 

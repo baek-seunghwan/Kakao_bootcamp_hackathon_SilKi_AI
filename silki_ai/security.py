@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
+from uuid import UUID
 
 import jwt
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -35,6 +36,21 @@ class TokenClaims(BaseModel):
         if not audiences or any(not audience.strip() for audience in audiences):
             raise ValueError("aud must contain at least one non-blank audience")
         return value
+
+    @field_validator("sub", "store_id")
+    @classmethod
+    def require_spring_uuid_identifiers(cls, value: str) -> str:
+        try:
+            UUID(value)
+        except ValueError as exc:
+            raise ValueError("order session and store claims must be UUIDs") from exc
+        return value
+
+    @property
+    def order_session_id(self) -> str:
+        """Expose the Spring ``sub`` claim using its domain name."""
+
+        return self.sub
 
 
 class TokenValidationError(ValueError):

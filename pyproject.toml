@@ -15,6 +15,7 @@ dependencies = [
   "pydantic-settings>=2.10,<3",
   "PyJWT[crypto]>=2.10,<3",
   "google-genai>=1.30,<2",
+  "httpx>=0.28,<1",
   "grpcio>=1.74,<2",
   "protobuf>=6.31,<7",
   "psycopg[binary,pool]>=3.2,<4",
@@ -23,6 +24,7 @@ dependencies = [
   "torch==2.13.0; sys_platform == 'darwin'",
   "torch==2.13.0+cpu; sys_platform != 'darwin'",
   "webrtcvad-wheels>=2.0.14,<3",
+  "edge-tts>=7.2,<8",
 ]
 
 [tool.uv.sources]
@@ -36,7 +38,6 @@ explicit = true
 [project.optional-dependencies]
 dev = [
   "grpcio-tools>=1.74,<2",
-  "httpx>=0.28,<1",
   "httpx2>=2.12,<3",
   "pytest>=8.4,<9",
   "pytest-asyncio>=1.1,<2",
@@ -63,3 +64,7 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.per-file-ignores]
+# This test-only page intentionally embeds minified HTML/CSS/JavaScript.
+"silki_ai/clova_test_app.py" = ["E501"]

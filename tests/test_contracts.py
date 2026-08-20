@@ -10,6 +10,9 @@ from silki_ai.contracts import (
     CLIENT_MESSAGE_ADAPTER,
     SERVER_MESSAGE_ADAPTER,
     CartContext,
+    DialogChoice,
+    DialogClarification,
+    DialogProposal,
     GeminiQuery,
     MenuCandidate,
     MenuCandidates,
@@ -37,7 +40,94 @@ def test_client_message_accepts_camel_case_and_serializes_public_contract() -> N
         "accessToken": "signed-token",
         "basedOnCartVersion": 7,
         "cartItems": [{"menuId": "menu-1", "quantity": 2, "optionIds": []}],
+        "capabilities": [],
     }
+
+
+def test_dialog_v1_capability_and_choice_control_are_strict() -> None:
+    start = CLIENT_MESSAGE_ADAPTER.validate_python(
+        {
+            "type": "session.start",
+            "accessToken": "signed-token",
+            "basedOnCartVersion": 0,
+            "cartItems": [],
+            "capabilities": ["dialog.v1"],
+        }
+    )
+    assert isinstance(start, SessionStart)
+    assert start.capabilities == ["dialog.v1"]
+
+    correlation = {
+        "sessionId": str(uuid4()),
+        "conversationId": str(uuid4()),
+        "dialogId": str(uuid4()),
+        "revision": 3,
+    }
+    choice = CLIENT_MESSAGE_ADAPTER.validate_python(
+        {
+            "type": "dialog.choice",
+            **correlation,
+            "choiceId": "temperature:ice",
+            "value": "ice",
+            "label": "차갑게",
+        }
+    )
+    assert isinstance(choice, DialogChoice)
+
+    with pytest.raises(ValidationError):
+        CLIENT_MESSAGE_ADAPTER.validate_python(
+            {
+                "type": "session.start",
+                "accessToken": "signed-token",
+                "basedOnCartVersion": 0,
+                "cartItems": [],
+                "capabilities": ["dialog.v2"],
+            }
+        )
+
+
+def test_dialog_server_events_serialize_correlation_and_camel_case() -> None:
+    common = {
+        "session_id": uuid4(),
+        "conversation_id": uuid4(),
+        "dialog_id": uuid4(),
+        "revision": 2,
+        "turn_id": uuid4(),
+        "based_on_cart_version": 7,
+        "text": "차갑게 드릴까요?",
+        "tts_expected": True,
+    }
+    clarification = DialogClarification(
+        **common,
+        missing_slot="temperature",
+        choices=[{"id": "temperature:ice", "label": "차갑게", "value": "ice"}],
+        accumulated_slots={"searchQuery": "아메리카노", "attributes": {}},
+    )
+    payload = clarification.model_dump(mode="json", by_alias=True)
+    assert payload["conversationId"] == str(common["conversation_id"])
+    assert payload["missingSlot"] == "temperature"
+    assert payload["accumulatedSlots"]["quantity"] == 1
+
+    proposal = DialogProposal(
+        **(common | {"text": "아이스 아메리카노 한 잔이 맞나요?"}),
+        menu={"menuId": "m-1", "name": "아이스 아메리카노", "score": 0.9},
+        attributes={"temperature": "ice"},
+        resolved_options=[{"groupCode": "TEMPERATURE", "valueCode": "ICE"}],
+        degraded=False,
+    )
+    validated = SERVER_MESSAGE_ADAPTER.validate_python(
+        proposal.model_dump(mode="json", by_alias=True)
+    )
+    assert isinstance(validated, DialogProposal)
+    assert validated.resolved_options[0].value_code == "ICE"
+
+    with pytest.raises(ValidationError):
+        DialogProposal(
+            **(common | {"text": "너무 많은 수량"}),
+            menu={"menuId": "m-1", "name": "아메리카노", "score": 0.9},
+            quantity=21,
+            attributes={},
+        )
 
 
 def test_cart_context_rejects_invalid_versions_and_unknown_fields() -> None:
@@ -139,13 +229,72 @@ def test_blank_optional_environment_values_are_unset() -> None:
         clova_secret_key="",
         clova_keyword_file="",
         gemini_api_key="",
+        fish_tts_api_key="",
+        fish_tts_reference_id="",
         internal_api_key="",
     )
 
     assert settings.clova_secret_key is None
     assert settings.clova_keyword_file is None
     assert settings.gemini_api_key is None
+    assert settings.fish_tts_api_key is None
+    assert settings.fish_tts_reference_id is None
     assert settings.internal_api_key is None
+
+
+def test_fish_tts_requires_private_service_configuration_when_enabled() -> None:
+    with pytest.raises(ValidationError, match="fish_tts_base_url"):
+        Settings(_env_file=None, fish_tts_enabled=True)
+
+    with pytest.raises(ValidationError, match="fish_tts_api_key"):
+        Settings(
+            _env_file=None,
+            fish_tts_enabled=True,
+            fish_tts_base_url="http://10.0.2.15:8080",
+        )
+
+    with pytest.raises(ValidationError, match="must not contain a path"):
+        Settings(
+            _env_file=None,
+            fish_tts_enabled=True,
+            fish_tts_base_url="http://10.0.2.15:8080/v1/tts",
+            fish_tts_api_key="secret",
+        )
+
+    settings = Settings(
+        _env_file=None,
+        fish_tts_enabled=True,
+        fish_tts_base_url="http://10.0.2.15:8080/",
+        fish_tts_api_key="secret",
+    )
+    assert settings.fish_tts_base_url == "http://10.0.2.15:8080"
+
+
+def test_tts_provider_and_edge_voice_settings_are_validated() -> None:
+    settings = Settings(
+        _env_file=None,
+        tts_provider="edge",
+        edge_tts_voice="  ko-KR-SunHiNeural  ",
+        edge_tts_rate="-5%",
+    )
+
+    assert settings.effective_tts_provider == "edge"
+    assert settings.edge_tts_voice == "ko-KR-SunHiNeural"
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, tts_provider="browser")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, edge_tts_rate="fast")
+
+
+def test_explicit_provider_overrides_legacy_fish_enabled_flag() -> None:
+    settings = Settings(
+        _env_file=None,
+        tts_provider="disabled",
+        fish_tts_enabled=True,
+    )
+
+    assert settings.effective_tts_provider == "disabled"
 
 
 def test_blank_required_jwt_issuer_is_rejected() -> None:

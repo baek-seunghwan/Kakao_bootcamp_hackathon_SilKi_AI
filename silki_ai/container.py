@@ -9,7 +9,7 @@ from typing import Any
 from psycopg_pool import AsyncConnectionPool
 from webrtcvad import Vad
 
-from silki_ai.clova import ClovaStreamingClient, load_clova_keywords
+from silki_ai.clova import ClovaStreamingClient, load_clova_keyword_groups
 from silki_ai.config import Settings
 from silki_ai.embeddings import SentenceTransformerEmbedder
 from silki_ai.nlp import GeminiQueryNormalizer
@@ -17,6 +17,7 @@ from silki_ai.pgvector_store import PgVectorMenuStore
 from silki_ai.recommendation import MenuRecommendationService
 from silki_ai.reindex import MenuReindexService
 from silki_ai.security import AccessTokenVerifier
+from silki_ai.tts import EdgeTtsClient, FishSpeechTtsClient
 
 
 class ApplicationContainer:
@@ -61,6 +62,29 @@ class ApplicationContainer:
             score_threshold=settings.search_score_threshold,
         )
         self.reindex_service = MenuReindexService(self.menu_store, self.embedder)
+        tts_provider = settings.effective_tts_provider
+        if tts_provider == "edge":
+            self.tts_client = EdgeTtsClient(
+                voice=settings.edge_tts_voice,
+                rate=settings.edge_tts_rate,
+                volume=settings.edge_tts_volume,
+                pitch=settings.edge_tts_pitch,
+                timeout_seconds=settings.tts_timeout_seconds,
+                max_audio_bytes=settings.tts_max_audio_bytes,
+            )
+        elif tts_provider == "fish":
+            if settings.fish_tts_api_key is None:  # guarded by Settings validation
+                raise ValueError("Fish Audio API key is not configured")
+            self.tts_client = FishSpeechTtsClient(
+                base_url=settings.fish_tts_base_url,
+                api_key=settings.fish_tts_api_key.get_secret_value(),
+                audio_format=settings.fish_tts_format,
+                reference_id=settings.fish_tts_reference_id,
+                timeout_seconds=settings.fish_tts_timeout_seconds,
+                max_audio_bytes=settings.fish_tts_max_audio_bytes,
+            )
+        else:
+            self.tts_client = None
         self._started = False
 
     async def start(self) -> None:
@@ -78,10 +102,16 @@ class ApplicationContainer:
         self._started = True
 
     async def close(self) -> None:
-        await self.query_normalizer.aclose()
-        if not self.pool.closed:
-            await self.pool.close()
-        self._started = False
+        try:
+            if self.tts_client is not None:
+                await self.tts_client.aclose()
+        finally:
+            try:
+                await self.query_normalizer.aclose()
+            finally:
+                if not self.pool.closed:
+                    await self.pool.close()
+                self._started = False
 
     async def readiness(self) -> dict[str, bool]:
         database_ready = False
@@ -136,6 +166,18 @@ class ApplicationContainer:
             ),
             "internalApiCredentials": bool(self.settings.internal_api_key),
             "embeddingModel": (self.embedder.loaded if self.settings.embedding_preload else True),
+            # TTS is a deliberately optional/degraded path. This check only
+            # confirms that an enabled client was constructed; provider health
+            # never makes STT or menu recommendation unready.
+            "ttsConfiguration": (
+                self.settings.effective_tts_provider == "disabled"
+                or self.tts_client is not None
+            ),
+            # Preserve the previous readiness key for existing dashboards.
+            "fishTtsConfiguration": (
+                self.settings.effective_tts_provider != "fish"
+                or self.tts_client is not None
+            ),
         }
 
     def token_verifier(self) -> AccessTokenVerifier:
@@ -163,8 +205,10 @@ class ApplicationContainer:
                 "durationThreshold": 20_000,
                 "syllableThreshold": 0,
             }
+        # Weighted groups from the keyword file's "# weight: N" headers; a
+        # headerless group falls back to settings.clova_keyword_weight.
         boosting_keywords = (
-            load_clova_keywords(self.settings.clova_keyword_file)
+            load_clova_keyword_groups(self.settings.clova_keyword_file)
             if self.settings.clova_keyword_boosting_enabled
             else ()
         )
