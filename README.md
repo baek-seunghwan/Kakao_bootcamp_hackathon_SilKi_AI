@@ -20,7 +20,7 @@ React ── WSS /ai/ws ──> FastAPI ── gRPC ──> CLOVA Speech
 - Gemini `gemini-3.5-flash-lite`는 최종 STT를 `search_query`, `quantity`, 메뉴 속성으로만 정제합니다. 응답이 유효하지 않거나 느리거나 실패하면 결정론적 추출로 대체하고 `degraded=true`를 설정합니다.
 - 메뉴 이름, 설명, 카테고리, 태그를 대상으로 하는 매장 격리 pgvector 검색.
 - 권한 있는 메뉴 테이블에서 Spring이 트리거하는 리비전 안전 재색인.
-- `ai-ws` 대상을 갖는 짧은 수명의 Spring 서명 액세스 토큰.
+- `RS256`, `iss=silki-be`, `aud=ai-ws`로 고정된 짧은 수명의 Spring 서명 액세스 토큰.
 
 Redis 기반 일회성 `jti` 소진은 의도적으로 P2에 남겨 두었습니다.
 
@@ -59,14 +59,19 @@ tests/                    오프라인 단위 및 계약 테스트
 | CLOVA 키워드 파일 | `SILKI_AI_CLOVA_KEYWORD_FILE` | 선택값, 미설정 시 패키지의 20개 메뉴 키워드 목록 사용 |
 | Gemini API 키 | `SILKI_AI_GEMINI_API_KEY` | Google AI Studio / Gemini API |
 | Spring JWT 검증 공개 키 | `SILKI_AI_JWT_PUBLIC_KEY` | 풀스택/Spring 팀 |
+| JWT 알고리즘/발급자/대상 | `SILKI_AI_JWT_ALGORITHMS`, `SILKI_AI_JWT_ISSUER`, `SILKI_AI_JWT_AUDIENCE` | 각각 `["RS256"]`, `silki-be`, `ai-ws` 고정 |
+| JWT 최대 수명 | `SILKI_AI_JWT_MAX_TTL_SECONDS` | 기본 180초; Spring 기본 발급 수명 120초 |
 | Spring-AI 간 공유 시크릿 | `SILKI_AI_INTERNAL_API_KEY` | Secret Manager로 생성 및 공유 |
 | PostgreSQL 연결 URL | `SILKI_AI_DATABASE_URL` | 클라우드/데이터베이스 팀 |
+| Spring 메뉴 호환 뷰 | `SILKI_AI_MENU_SOURCE_TABLE` | `public.ai_menu_source` |
 
 CLOVA 스트리밍에는 CSR Client ID나 장문 인식 Invoke URL이 필요하지 않습니다.
 기본 키워드 목록은 `silki_ai/resources/clova_keywords.txt`에서 한 줄에 하나씩 관리하며,
 서버가 스트리밍 CONFIG 요청의 `keywordBoosting`에 직접 넣습니다. 직접 부스팅을 켜면
 콘솔에 저장된 도메인 키워드는 해당 요청에 함께 적용하지 않습니다.
 Spring 서명 개인 키는 Spring에만 남아 있어야 하며, AI에는 공개 검증 키만 전달됩니다.
+AI는 RSA 2048비트 이상의 공개 키만 허용하고 `sub`, `storeId`, `aud`, `iss`, `iat`, `exp`,
+`jti`를 모두 검증합니다. 브라우저용 대칭 키나 HS256/ES256 폴백은 없습니다.
 공개 임베딩 모델에는 Hugging Face 토큰이 필요하지 않습니다.
 
 ## 로컬 설정
@@ -105,14 +110,16 @@ uvicorn silki_ai.app:app --reload
 
 상태 확인 엔드포인트는 `/health/live`, `/health/ready`입니다. 공개 WebSocket 경로는 `/ai/ws`이며, 인프라는 WebSocket 업그레이드를 활성화해 이 경로를 FastAPI로 라우팅해야 합니다.
 
-준비 상태 확인에는 PostgreSQL 소스/AI 테이블, JWT 공개 키, CLOVA Secret Key, 생성된 CLOVA 프로토콜 스텁 및 내부 재색인 자격 증명이 필요합니다.
+준비 상태 확인에는 `public.ai_menu_source`와 AI 테이블, 실제로 파싱 가능한 RSA JWT 공개 키,
+CLOVA Secret Key, 생성된 CLOVA 프로토콜 스텁 및 내부 재색인 자격 증명이 필요합니다.
+`/health/ready`는 메뉴 뷰를 `menuSourceRelation`, AI 소유 테이블을 `databaseSchema`로 구분해 보고합니다.
 Gemini 키가 없어도 서비스는 준비되지 않은 상태가 되지 않습니다. 결정론적 `degraded=true` 경로는 의도된 가용성 폴백이기 때문입니다.
 
 ## 연동
 
 - [WebSocket 및 재색인 계약](docs/api-contract.md)
 - [풀스택 및 클라우드 인수인계](docs/team-handoff.md)
-- [Spring 메뉴 원본 기준 DDL](docs/spring-menu-contract.sql)
+- [Spring 메뉴 호환 뷰 검증 SQL](docs/spring-menu-contract.sql)
 - [CLOVA proto 설정](proto/README.md)
 
 ## 검증

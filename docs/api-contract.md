@@ -5,7 +5,9 @@ WebSocket 경계의 JSON 필드는 camelCase를 사용합니다. 오디오는 �
 
 ## 인증 및 세션 시작
 
-Spring은 `sub`, `storeId`, `aud`, `exp`, `jti`를 포함하는 짧은 수명의 비대칭 JWT를 발급합니다.
+Spring은 `RS256`으로만 서명하고 `sub`, `storeId`, `aud`, `iss`, `iat`, `exp`, `jti`를
+포함하는 짧은 수명의 JWT를 발급합니다. `sub`는 주문 세션 UUID, `storeId`는 Spring이
+주문 세션에서 조회한 매장 UUID이며 클라이언트 입력을 사용하지 않습니다.
 `/ai/ws`를 연 뒤 클라이언트는 3초 이내에 다음 메시지를 보내야 합니다.
 
 ```json
@@ -17,9 +19,11 @@ Spring은 `sub`, `storeId`, `aud`, `exp`, `jti`를 포함하는 짧은 수명의
 }
 ```
 
-FastAPI는 `aud=ai-ws`를 검증하고 토큰의 `storeId`를 연결에 바인딩한 뒤 새 `sessionId`를 생성하여 `session.ready`로 응답합니다.
-재연결할 때는 항상 새 `sessionId`가 생성됩니다. P1은 설정된 RS*/ES* 알고리즘만 허용합니다.
-토큰은 수분 이내에 만료되어야 합니다. Spring은 서명 개인 키를 보관하고 AI에는 공개 검증 키만 전달합니다.
+FastAPI는 `alg=RS256`, `iss=silki-be`, 단일 `aud=ai-ws`, 서명, 필수 claim, 만료와 최대
+수명을 검증하고 토큰의 `storeId`를 연결에 바인딩한 뒤 새 `sessionId`를 생성하여
+`session.ready`로 응답합니다. 인증 실패 시 `authentication_failed`를 전송하고 4401로 닫으며,
+검증 전에는 CLOVA 스트림을 만들지 않습니다. 재연결할 때는 새 토큰과 새 WebSocket을 사용해야 합니다.
+Spring은 서명 개인 키를 보관하고 AI에는 RSA 공개 검증 키만 전달합니다.
 Redis 기반 일회성 `jti` 소진은 P2입니다.
 
 ## 오디오 및 턴 이벤트
@@ -127,11 +131,15 @@ AI는 권한 있는 PostgreSQL 메뉴 행을 읽고 자체 임베딩 테이블�
 
 P1에서 `menuIds`는 알림을 트리거한 행을 기록하지만, AI는 항상 현재 매장의 전체 스냅샷을 읽고 다시 발행합니다.
 이 방식은 매장 수준 리비전 멱등성을 유지하면서 순서가 뒤바뀐 콜백으로 이전에 커밋된 메뉴 변경이 유실되는 일을 막습니다.
-삭제되었거나 판매 불가가 된 행은 해당 임베딩을 삭제합니다. 호출은 메뉴 트랜잭션 커밋 후에 이루어지고 Spring에서 재시도하며,
-그 트랜잭션을 롤백하지 않습니다. P2에서는 항목별 순서 의미론을 도입한 후 실제 메뉴 수준 페이로드 업서트/삭제를 추가할 수 있습니다.
+삭제되었거나 판매 불가가 된 행은 해당 임베딩을 삭제합니다. 현재 Spring 구현은 메뉴 트랜잭션
+커밋 후 동기 호출을 한 번 수행하고, 실패하면 로그만 남기므로 메뉴 트랜잭션을 롤백하지 않습니다.
+AI의 리비전 처리는 멱등하지만 전달 자체는 아직 내구성이 없습니다. 운영 전 Spring에 outbox/작업 큐와
+지수 백오프 재시도를 추가해야 합니다. P2에서는 항목별 순서 의미론을 도입한 뒤 실제 메뉴 수준
+페이로드 업서트/삭제 동기화를 추가할 수 있습니다.
 
-P1 소스 관계의 기본값은 `public.menus`이며 다음을 노출해야 합니다.
-구현 가능한 기준과 제약 조건은 [`spring-menu-contract.sql`](spring-menu-contract.sql)에 있습니다.
+P1 소스 관계의 기본값은 Spring Flyway가 제공하는 `public.ai_menu_source` 호환 뷰이며
+다음 열을 노출해야 합니다.
+배포 후 AI DB 계정으로 실행할 검증 쿼리는 [`spring-menu-contract.sql`](spring-menu-contract.sql)에 있습니다.
 
 | 열 | 필수 의미 |
 | --- | --- |

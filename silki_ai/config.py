@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ASYMMETRIC_JWT_ALGORITHMS = frozenset({"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"})
+JWT_ALGORITHM = "RS256"
 
 
 class Settings(BaseSettings):
@@ -38,10 +38,11 @@ class Settings(BaseSettings):
     websocket_idle_timeout_seconds: float = Field(default=120.0, gt=0)
 
     jwt_public_key: str = ""
-    jwt_algorithms: tuple[str, ...] = ("RS256", "ES256")
-    jwt_audience: str = "ai-ws"
-    jwt_issuer: str | None = None
+    jwt_algorithms: tuple[str, ...] = (JWT_ALGORITHM,)
+    jwt_audience: str = Field(default="ai-ws", min_length=1, max_length=256)
+    jwt_issuer: str = Field(default="silki-be", min_length=1, max_length=256)
     jwt_leeway_seconds: int = Field(default=5, ge=0, le=60)
+    jwt_max_ttl_seconds: int = Field(default=180, gt=0, le=180)
 
     audio_sample_rate_hz: Literal[16000] = 16000
     audio_channels: Literal[1] = 1
@@ -67,7 +68,7 @@ class Settings(BaseSettings):
     gemini_timeout_seconds: float = Field(default=3.0, gt=0)
 
     database_url: str = "postgresql://silki:silki@localhost:5432/silki"
-    menu_source_table: str = "public.menus"
+    menu_source_table: str = "public.ai_menu_source"
     embedding_table: str = "ai.menu_embeddings"
     reindex_state_table: str = "ai.reindex_state"
     embedding_dimension: int = Field(default=768, gt=0)
@@ -88,8 +89,14 @@ class Settings(BaseSettings):
             return value.replace("\\n", "\n").strip()
         return value
 
+    @field_validator("jwt_audience", "jwt_issuer", mode="before")
+    @classmethod
+    def strip_required_jwt_identifiers(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
     @field_validator(
-        "jwt_issuer",
         "clova_secret_key",
         "clova_keyword_file",
         "gemini_api_key",
@@ -124,12 +131,8 @@ class Settings(BaseSettings):
     @classmethod
     def require_asymmetric_algorithms(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         normalized = tuple(dict.fromkeys(algorithm.upper() for algorithm in value))
-        if not normalized:
-            raise ValueError("at least one JWT algorithm is required")
-        unsupported = set(normalized) - ASYMMETRIC_JWT_ALGORITHMS
-        if unsupported:
-            names = ", ".join(sorted(unsupported))
-            raise ValueError(f"only RS*/ES* JWT algorithms are allowed: {names}")
+        if normalized != (JWT_ALGORITHM,):
+            raise ValueError("JWT algorithms must contain RS256 only")
         return normalized
 
     @model_validator(mode="after")

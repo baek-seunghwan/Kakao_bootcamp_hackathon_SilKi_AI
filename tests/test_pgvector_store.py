@@ -31,6 +31,23 @@ class FakeCursor:
         return self.rows
 
 
+@pytest.mark.asyncio
+async def test_source_contract_check_uses_compatible_view_and_all_required_columns() -> None:
+    pool = FakePool([])
+    store = PgVectorMenuStore(pool, embedding_dimension=2)
+
+    await store.check_source_contract()
+
+    query, parameters = pool.cursor.executions[0]
+    assert 'FROM "public"."ai_menu_source"' in query
+    assert "store_id::TEXT" in query
+    assert "menu_id::TEXT" in query
+    assert "COALESCE(flavor_tags, ARRAY[]::TEXT[])" in query
+    assert "is_available IS TRUE" in query
+    assert "LIMIT 0" in query
+    assert parameters is None
+
+
 class FakeConnection:
     def __init__(self, cursor: FakeCursor) -> None:
         self._cursor = cursor

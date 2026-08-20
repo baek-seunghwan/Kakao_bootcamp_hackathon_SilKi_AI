@@ -86,6 +86,8 @@ class ApplicationContainer:
     async def readiness(self) -> dict[str, bool]:
         database_ready = False
         schema_ready = False
+        menu_source_ready = False
+        menu_source_exists = False
         if self._started and not self.pool.closed:
             try:
                 await self.pool.check()
@@ -104,14 +106,29 @@ class ApplicationContainer:
                             ),
                         )
                         row = await cursor.fetchone()
-                        schema_ready = row is not None and all(bool(value) for value in row)
+                        if row is not None:
+                            menu_source_exists = bool(row[0])
+                            schema_ready = all(bool(value) for value in row[1:])
             except Exception:
                 database_ready = False
                 schema_ready = False
+                menu_source_exists = False
+        if database_ready and menu_source_exists:
+            try:
+                await self.menu_store.check_source_contract()
+                menu_source_ready = True
+            except Exception:
+                menu_source_ready = False
+        try:
+            self.token_verifier()
+            jwt_verification_ready = True
+        except (TypeError, ValueError):
+            jwt_verification_ready = False
         return {
             "database": database_ready,
             "databaseSchema": schema_ready,
-            "jwtVerificationKey": bool(self.settings.jwt_public_key),
+            "menuSourceRelation": menu_source_ready,
+            "jwtVerificationKey": jwt_verification_ready,
             "clovaCredentials": bool(self.settings.clova_secret_key),
             "clovaProtocol": (
                 importlib.util.find_spec("silki_ai.generated.nest_pb2") is not None
@@ -128,6 +145,7 @@ class ApplicationContainer:
             algorithms=self.settings.jwt_algorithms,
             issuer=self.settings.jwt_issuer,
             leeway_seconds=self.settings.jwt_leeway_seconds,
+            max_ttl_seconds=self.settings.jwt_max_ttl_seconds,
         )
 
     def create_speech_client(self) -> ClovaStreamingClient:

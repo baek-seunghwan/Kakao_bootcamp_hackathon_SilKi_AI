@@ -6,24 +6,35 @@ from collections.abc import Sequence
 from datetime import datetime
 
 import jwt
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from silki_ai.config import ASYMMETRIC_JWT_ALGORITHMS
+from silki_ai.config import JWT_ALGORITHM
 
 
 class TokenClaims(BaseModel):
     """Claims required to open an AI WebSocket session."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    model_config = ConfigDict(populate_by_name=True, extra="ignore", str_strip_whitespace=True)
 
     sub: str = Field(min_length=1, max_length=256)
     store_id: str = Field(alias="storeId", min_length=1, max_length=128)
     aud: str | list[str]
     exp: datetime
     jti: str = Field(min_length=1, max_length=256)
-    iss: str | None = None
-    iat: datetime | None = None
+    iss: str = Field(min_length=1, max_length=256)
+    iat: datetime
     nbf: datetime | None = None
+
+    @field_validator("aud")
+    @classmethod
+    def require_nonempty_audience(cls, value: str | list[str]) -> str | list[str]:
+        audiences = [value] if isinstance(value, str) else value
+        if not audiences or any(not audience.strip() for audience in audiences):
+            raise ValueError("aud must contain at least one non-blank audience")
+        return value
 
 
 class TokenValidationError(ValueError):
@@ -35,9 +46,9 @@ class TokenValidationError(ValueError):
 
 
 class AccessTokenVerifier:
-    """Validate asymmetric JWT access tokens issued by Spring.
+    """Validate RS256 JWT access tokens issued by Spring.
 
-    Algorithm choice is configured out-of-band and also checked against the token
+    The fixed algorithm is checked in both configuration and the protected token
     header. This prevents algorithm confusion and explicitly excludes symmetric
     secrets from the browser-facing authentication flow.
     """
@@ -47,25 +58,39 @@ class AccessTokenVerifier:
         public_key: str,
         *,
         audience: str = "ai-ws",
-        algorithms: Sequence[str] = ("RS256", "ES256"),
-        issuer: str | None = None,
+        algorithms: Sequence[str] = (JWT_ALGORITHM,),
+        issuer: str = "silki-be",
         leeway_seconds: int = 0,
+        max_ttl_seconds: int = 180,
     ) -> None:
-        if not public_key.strip():
+        if not isinstance(public_key, str) or not public_key.strip():
             raise ValueError("a JWT public key is required")
         normalized = tuple(dict.fromkeys(value.upper() for value in algorithms))
-        if not normalized or set(normalized) - ASYMMETRIC_JWT_ALGORITHMS:
-            raise ValueError("only configured RS*/ES* JWT algorithms are allowed")
-        if not audience:
+        if normalized != (JWT_ALGORITHM,):
+            raise ValueError("JWT verification must use RS256 only")
+        if not audience.strip():
             raise ValueError("a JWT audience is required")
+        if not issuer.strip():
+            raise ValueError("a JWT issuer is required")
         if leeway_seconds < 0:
             raise ValueError("JWT leeway cannot be negative")
+        if not 0 < max_ttl_seconds <= 180:
+            raise ValueError("JWT maximum TTL must be between 1 and 180 seconds")
 
-        self._public_key = public_key
+        try:
+            verification_key = serialization.load_pem_public_key(public_key.encode("utf-8"))
+        except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+            raise ValueError("JWT public key must be a valid PEM-encoded RSA public key") from exc
+        if not isinstance(verification_key, rsa.RSAPublicKey):
+            raise ValueError("JWT public key must be an RSA public key")
+        if verification_key.key_size < 2048:
+            raise ValueError("JWT RSA public key must be at least 2048 bits")
+
+        self._public_key = verification_key
         self._audience = audience
-        self._algorithms = normalized
         self._issuer = issuer
         self._leeway_seconds = leeway_seconds
+        self._max_ttl_seconds = max_ttl_seconds
 
     def verify(self, token: str) -> TokenClaims:
         if not token or not token.strip():
@@ -74,22 +99,23 @@ class AccessTokenVerifier:
         try:
             header = jwt.get_unverified_header(token)
             algorithm = header.get("alg")
-            if algorithm not in self._algorithms:
+            if algorithm != JWT_ALGORITHM:
                 raise TokenValidationError()
 
             decode_options: dict[str, object] = {
-                "algorithms": list(self._algorithms),
+                "algorithms": [JWT_ALGORITHM],
                 "audience": self._audience,
+                "issuer": self._issuer,
                 "leeway": self._leeway_seconds,
                 "options": {
-                    "require": ["sub", "storeId", "aud", "exp", "jti"],
+                    "require": ["sub", "storeId", "aud", "iss", "iat", "exp", "jti"],
                     "verify_signature": True,
                     "verify_aud": True,
+                    "verify_iss": True,
+                    "verify_iat": True,
                     "verify_exp": True,
                 },
             }
-            if self._issuer is not None:
-                decode_options["issuer"] = self._issuer
 
             payload = jwt.decode(token, self._public_key, **decode_options)
             claims = TokenClaims.model_validate(payload)
@@ -98,7 +124,12 @@ class AccessTokenVerifier:
         except (jwt.PyJWTError, ValidationError, TypeError, ValueError) as exc:
             raise TokenValidationError() from exc
 
-        if self._audience not in ([claims.aud] if isinstance(claims.aud, str) else claims.aud):
-            # Kept as an explicit invariant even though PyJWT already verifies it.
+        audiences = [claims.aud] if isinstance(claims.aud, str) else claims.aud
+        if audiences != [self._audience] or claims.iss != self._issuer:
+            # Keep exact service binding as an explicit invariant even though
+            # PyJWT already verifies that the configured values are present.
+            raise TokenValidationError()
+        token_ttl_seconds = (claims.exp - claims.iat).total_seconds()
+        if not 0 < token_ttl_seconds <= self._max_ttl_seconds:
             raise TokenValidationError()
         return claims

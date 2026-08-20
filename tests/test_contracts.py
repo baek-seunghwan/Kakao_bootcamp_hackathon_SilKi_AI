@@ -136,18 +136,21 @@ def test_session_start_accepts_normal_rs256_token_length() -> None:
 def test_blank_optional_environment_values_are_unset() -> None:
     settings = Settings(
         _env_file=None,
-        jwt_issuer="",
         clova_secret_key="",
         clova_keyword_file="",
         gemini_api_key="",
         internal_api_key="",
     )
 
-    assert settings.jwt_issuer is None
     assert settings.clova_secret_key is None
     assert settings.clova_keyword_file is None
     assert settings.gemini_api_key is None
     assert settings.internal_api_key is None
+
+
+def test_blank_required_jwt_issuer_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, jwt_issuer="")
 
 
 def test_async_turn_events_keep_session_and_turn_ids_separate() -> None:

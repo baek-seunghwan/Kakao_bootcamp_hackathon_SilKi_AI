@@ -1,8 +1,8 @@
 """PostgreSQL/pgvector persistence for menu retrieval and reindexing.
 
-The default source relation is Spring-owned and read-only to this service:
-``public.menus``.  Only ``ai.menu_embeddings`` and ``ai.reindex_state`` are
-written by the AI service.
+The default source relation is the Spring-owned, read-only compatibility view
+``public.ai_menu_source``.  Only ``ai.menu_embeddings`` and
+``ai.reindex_state`` are written by the AI service.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ class PgVectorMenuStore:
         self,
         pool: Any,
         *,
-        menu_table: str = "public.menus",
+        menu_table: str = "public.ai_menu_source",
         embedding_table: str = "ai.menu_embeddings",
         revision_table: str = "ai.reindex_state",
         embedding_dimension: int = 768,
@@ -131,6 +131,33 @@ class PgVectorMenuStore:
             async with connection.cursor() as cursor:
                 for statement in statements:
                     await cursor.execute(statement)
+
+    async def check_source_contract(self) -> None:
+        """Verify that the configured relation is readable and exposes the P1 columns.
+
+        ``LIMIT 0`` makes this a schema/permission check only.  The explicit casts
+        also catch relations whose columns cannot satisfy the query contract without
+        reading or retaining any menu data.
+        """
+
+        query = f"""
+            SELECT
+                store_id::TEXT,
+                menu_id::TEXT,
+                name,
+                COALESCE(description, ''),
+                category::TEXT,
+                temperature::TEXT,
+                sweetness::TEXT,
+                caffeine::TEXT,
+                COALESCE(flavor_tags, ARRAY[]::TEXT[]),
+                is_available IS TRUE
+            FROM {self._menu_table}
+            LIMIT 0
+        """
+        async with self._pool.connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(query)
 
     async def search(
         self,
