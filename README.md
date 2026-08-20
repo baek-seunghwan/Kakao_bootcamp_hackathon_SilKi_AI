@@ -21,11 +21,14 @@ React ── WSS /ai/ws ──> FastAPI ── gRPC ──> CLOVA Speech
 - 모든 비동기 이벤트에서 `sessionId`와 `turnId`를 분리해 사용.
 - Gemini `gemini-3.5-flash-lite`는 최종 STT를 `search_query`, `quantity`, 메뉴 속성으로만 정제합니다. 응답이 유효하지 않거나 느리거나 실패하면 결정론적 추출로 대체하고 `degraded=true`를 설정합니다.
 - 메뉴 이름, 설명, 카테고리, 태그를 대상으로 하는 매장 격리 pgvector 검색.
+- `dialog.v1`에서는 누적 대화 상태로 후보를 최대 2개만 질문하고, 선택된 `menuId`를 고정한 채 온도 같은 옵션만 보완합니다.
+- 원본 STT에 명시된 매장 메뉴명은 공백·문장부호를 제거한 canonical 값으로 먼저 확인해 Gemini 오정규화로 다른 메뉴가 선택되지 않게 하며, 단일 온도 메뉴는 DB가 허용한 HOT/ICE만 제안합니다.
+- 최종 확인과 추가 주문 여부의 음성 답변을 `dialog.action`으로 반환하며, 실제 장바구니 반영과 화면 이동은 기존 FE/Spring 핸들러가 수행합니다.
 - 권한 있는 메뉴 테이블에서 Spring이 트리거하는 리비전 안전 재색인.
 - `RS256`, `iss=silki-be`, `aud=ai-ws`로 고정된 짧은 수명의 Spring 서명 액세스 토큰.
 - 토큰의 `sub=orderSessionId`와 `storeId`를 WebSocket 세션에 함께 바인딩하고
   `session.ready`에서 클라이언트가 확인할 수 있도록 반환.
-- 메뉴 후보를 먼저 반환한 뒤 선택한 비스트리밍 TTS 공급자의 음성을 `tts.audio`로 전달.
+- 질문·최종 제안·장바구니 추가 완료 문장을 선택한 비스트리밍 TTS 공급자의 음성으로 `tts.audio`에 전달.
   TTS 실패는 기록만 하고 STT/추천/WebSocket 세션을 실패시키지 않음.
 
 Redis 기반 일회성 `jti` 소진은 의도적으로 P2에 남겨 두었습니다.

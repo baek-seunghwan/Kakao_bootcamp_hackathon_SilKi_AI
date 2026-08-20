@@ -12,6 +12,13 @@ from silki_ai.nlp import GeminiQueryNormalizer
 
 
 class MenuSearchStore(Protocol):
+    async def find_unique_in_text(
+        self,
+        *,
+        store_id: str,
+        text: str,
+    ) -> MenuCandidate | None: ...
+
     async def search(
         self,
         *,
@@ -56,6 +63,18 @@ class MenuRecommendationService:
 
     async def recommend(self, *, store_id: str, transcript: str) -> RecommendationResult:
         normalized = await self._normalizer.normalize(transcript)
+        exact = await self._store.find_unique_in_text(
+            store_id=store_id,
+            text=transcript,
+        )
+        if exact is not None:
+            return RecommendationResult(
+                search_query=normalized.search_query,
+                quantity=normalized.quantity,
+                attributes=normalized.attributes,
+                degraded=normalized.degraded,
+                candidates=(exact,),
+            )
         query_vector = await self._embedder.embed_one(normalized.search_query)
         candidates = await self._store.search(
             store_id=store_id,

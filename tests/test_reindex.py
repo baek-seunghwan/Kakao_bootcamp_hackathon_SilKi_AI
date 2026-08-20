@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import pytest
 
 from silki_ai.contracts import ReindexRequest, ReindexStatus
+from silki_ai.embeddings import build_menu_search_text
 from silki_ai.pgvector_store import EmbeddedMenu, SourceMenu, StoreReindexResult
 from silki_ai.reindex import MenuReindexService
 
@@ -68,6 +69,19 @@ class FakeStore:
             indexed_count=len(embedded_menus),
             deleted_count=1,
         )
+
+
+def test_menu_search_document_includes_joined_name_alias() -> None:
+    document = build_menu_search_text(
+        {
+            "name": "카페 라떼",
+            "description": "고소한 우유 커피",
+            "category": "coffee",
+        }
+    )
+
+    assert "메뉴명: 카페 라떼" in document
+    assert "검색 별칭: 카페라떼" in document
 
 
 @pytest.mark.asyncio

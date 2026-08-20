@@ -10,8 +10,10 @@ from silki_ai.contracts import (
     CLIENT_MESSAGE_ADAPTER,
     SERVER_MESSAGE_ADAPTER,
     CartContext,
+    DialogAction,
     DialogChoice,
     DialogClarification,
+    DialogCompleted,
     DialogProposal,
     GeminiQuery,
     MenuCandidate,
@@ -128,6 +130,32 @@ def test_dialog_server_events_serialize_correlation_and_camel_case() -> None:
             quantity=21,
             attributes={},
         )
+
+
+def test_dialog_completion_and_spoken_action_keep_full_correlation() -> None:
+    correlation = {
+        "session_id": uuid4(),
+        "conversation_id": uuid4(),
+        "dialog_id": uuid4(),
+        "revision": 4,
+        "turn_id": uuid4(),
+    }
+    completed = DialogCompleted(**correlation, tts_expected=True)
+    completed_payload = completed.model_dump(mode="json", by_alias=True)
+
+    assert completed_payload["text"] == "장바구니에 담았어요. 더 주문하시겠어요?"
+    assert completed_payload["ttsExpected"] is True
+    assert completed_payload["turnId"] == str(correlation["turn_id"])
+
+    for action_name in ("accept", "reject", "continue", "finish"):
+        parsed = SERVER_MESSAGE_ADAPTER.validate_python(
+            DialogAction(**correlation, action=action_name).model_dump(mode="json", by_alias=True)
+        )
+        assert isinstance(parsed, DialogAction)
+        assert parsed.action == action_name
+
+    with pytest.raises(ValidationError):
+        DialogAction(**correlation, action="add_to_cart")
 
 
 def test_cart_context_rejects_invalid_versions_and_unknown_fields() -> None:

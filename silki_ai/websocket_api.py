@@ -18,6 +18,7 @@ from silki_ai.clova import ClovaEvent, ClovaEventKind
 from silki_ai.contracts import (
     CLIENT_MESSAGE_ADAPTER,
     CartContext,
+    DialogAction,
     DialogChoice,
     DialogClarification,
     DialogCompleted,
@@ -40,6 +41,7 @@ from silki_ai.contracts import (
     TurnStarted,
 )
 from silki_ai.dialog import (
+    DialogActionDecision,
     DialogClarificationDecision,
     DialogCompletedDecision,
     DialogNotReadyError,
@@ -275,8 +277,18 @@ class VoiceSession:
             self.based_on_cart_version = message.based_on_cart_version
             self.cart_items = tuple(message.cart_items)
             if self.dialog is not None and message.based_on_cart_version > previous_version:
-                if self.dialog.phase is DialogPhase.AWAITING_CONFIRMATION:
-                    completed = self.dialog.cart_completed()
+                completed: DialogCompletedDecision | None = None
+                if self.dialog.can_complete_cart:
+                    # The FE may open confirmation voice input before the user
+                    # presses the visible accept button.  cart_completed()
+                    # accepts that authoritative result only for the active
+                    # proposal (including a pending spoken accept action).
+                    was_listening = self.dialog.phase is DialogPhase.LISTENING
+                    with contextlib.suppress(DialogNotReadyError):
+                        completed = self.dialog.cart_completed()
+                    if completed is not None and was_listening:
+                        await self._discard_dialog_audio_turn()
+                if completed is not None:
                     await self._send_dialog_completed(completed)
                 elif self.dialog.phase is DialogPhase.PROCESSING:
                     if self._dialog_task is not None:
@@ -318,15 +330,7 @@ class VoiceSession:
                 self._preroll.clear()
                 return
             if isinstance(message, DialogChoice):
-                if self.dialog.phase is DialogPhase.LISTENING:
-                    # A visible choice remains valid after automatic voice input
-                    # opens. Prefer the explicit button selection and discard
-                    # any partial/noise-only audio from that listening window.
-                    self.turns.reset()
-                    self._audio_buffer.clear()
-                    self._preroll.clear()
-                    self._turn_versions.clear()
-                    await self._replace_speech_client()
+                was_listening = self.dialog.phase is DialogPhase.LISTENING
                 outcome = self.dialog.choose(
                     conversation_id=message.conversation_id,
                     dialog_id=message.dialog_id,
@@ -335,21 +339,32 @@ class VoiceSession:
                     value=message.value,
                     label=message.label,
                 )
+                if was_listening:
+                    # A visible choice remains valid after automatic voice input
+                    # opens. Prefer the validated button selection and discard
+                    # any partial/noise-only audio from that listening window.
+                    await self._discard_dialog_audio_turn()
                 await self._handle_dialog_outcome(outcome)
                 return
             if isinstance(message, DialogReject):
+                was_listening = self.dialog.phase is DialogPhase.LISTENING
                 decision = self.dialog.reject(
                     conversation_id=message.conversation_id,
                     dialog_id=message.dialog_id,
                     revision=message.revision,
                 )
+                if was_listening:
+                    await self._discard_dialog_audio_turn()
                 await self._send_dialog_decision(decision)
                 return
+            was_listening = self.dialog.phase is DialogPhase.LISTENING
             decision = self.dialog.reset(
                 conversation_id=message.conversation_id,
                 dialog_id=message.dialog_id,
                 revision=message.revision,
             )
+            if was_listening:
+                await self._discard_dialog_audio_turn()
             await self._send_dialog_decision(decision)
         except StaleDialogError:
             await self._error(
@@ -365,6 +380,21 @@ class VoiceSession:
                 retryable=True,
                 turn_id=self._dialog_turn_id,
             )
+
+    async def _discard_dialog_audio_turn(self) -> None:
+        """Discard one superseded dialog listening window atomically.
+
+        Visible controls and an authoritative cart update are allowed to win
+        over voice input that is still in progress.  Reset every local
+        correlation/buffer and replace the CLOVA stream so a late partial or
+        flush from that abandoned turn cannot finalize into the next prompt.
+        """
+
+        self.turns.reset()
+        self._audio_buffer.clear()
+        self._preroll.clear()
+        self._turn_versions.clear()
+        await self._replace_speech_client()
 
     async def _replace_speech_client(self) -> None:
         """Start a clean CLOVA stream for the next independently bounded turn.
@@ -512,7 +542,7 @@ class VoiceSession:
                     else self.based_on_cart_version
                 )
                 try:
-                    request = self.dialog.begin_turn(text)
+                    outcome = self.dialog.begin_turn(text)
                 except DialogNotReadyError:
                     await self._error(
                         ErrorCode.DIALOG_NOT_READY,
@@ -523,7 +553,7 @@ class VoiceSession:
                     return
                 self._dialog_turn_id = turn_id
                 self._dialog_based_on_cart_version = based_on_version
-                self._schedule_dialog_search(request, turn_id, based_on_version)
+                await self._handle_dialog_outcome(outcome)
 
     def _schedule_dialog_search(
         self,
@@ -595,7 +625,9 @@ class VoiceSession:
         self,
         outcome: DialogSearchRequest
         | DialogClarificationDecision
-        | DialogProposalDecision,
+        | DialogProposalDecision
+        | DialogCompletedDecision
+        | DialogActionDecision,
     ) -> None:
         if isinstance(outcome, DialogSearchRequest):
             if self._dialog_turn_id is None:
@@ -605,6 +637,12 @@ class VoiceSession:
                 self._dialog_turn_id,
                 self.based_on_cart_version,
             )
+            return
+        if isinstance(outcome, DialogCompletedDecision):
+            await self._send_dialog_completed(outcome)
+            return
+        if isinstance(outcome, DialogActionDecision):
+            await self._send_dialog_action(outcome)
             return
         await self._send_dialog_decision(outcome)
 
@@ -660,19 +698,43 @@ class VoiceSession:
             await self._send_tts_unavailable(decision, purpose, turn_id)
 
     async def _send_dialog_completed(self, decision: DialogCompletedDecision) -> None:
+        if self._dialog_turn_id is None:
+            raise DialogNotReadyError("dialog completion has no correlated speech turn")
+        turn_id = _uuid(self._dialog_turn_id)
+        tts_expected = getattr(self.container, "tts_client", None) is not None
         await self.sender.send_model(
             DialogCompleted(
                 session_id=self.session_id,
                 conversation_id=decision.conversation_id,
                 dialog_id=decision.dialog_id,
                 revision=decision.revision,
+                turn_id=turn_id,
                 text=decision.text,
+                tts_expected=tts_expected,
+            )
+        )
+        if tts_expected:
+            self._schedule_dialog_tts(decision, "completion", turn_id)
+        else:
+            await self._send_tts_unavailable(decision, "completion", turn_id)
+
+    async def _send_dialog_action(self, decision: DialogActionDecision) -> None:
+        if self._dialog_turn_id is None:
+            raise DialogNotReadyError("dialog action has no correlated speech turn")
+        await self.sender.send_model(
+            DialogAction(
+                session_id=self.session_id,
+                conversation_id=decision.conversation_id,
+                dialog_id=decision.dialog_id,
+                revision=decision.revision,
+                turn_id=_uuid(self._dialog_turn_id),
+                action=decision.action,
             )
         )
 
     def _schedule_dialog_tts(
         self,
-        decision: DialogClarificationDecision | DialogProposalDecision,
+        decision: (DialogClarificationDecision | DialogProposalDecision | DialogCompletedDecision),
         purpose: str,
         turn_id: UUID,
     ) -> None:
@@ -685,7 +747,7 @@ class VoiceSession:
 
     async def _send_dialog_tts(
         self,
-        decision: DialogClarificationDecision | DialogProposalDecision,
+        decision: (DialogClarificationDecision | DialogProposalDecision | DialogCompletedDecision),
         purpose: str,
         turn_id: UUID,
     ) -> None:
@@ -723,7 +785,7 @@ class VoiceSession:
 
     async def _send_tts_unavailable(
         self,
-        decision: DialogClarificationDecision | DialogProposalDecision,
+        decision: (DialogClarificationDecision | DialogProposalDecision | DialogCompletedDecision),
         purpose: str,
         turn_id: UUID,
     ) -> None:
@@ -743,13 +805,14 @@ class VoiceSession:
 
     def _dialog_is_current(
         self,
-        decision: DialogClarificationDecision | DialogProposalDecision,
+        decision: (DialogClarificationDecision | DialogProposalDecision | DialogCompletedDecision),
     ) -> bool:
-        expected_phase = (
-            DialogPhase.AWAITING_CLARIFICATION
-            if isinstance(decision, DialogClarificationDecision)
-            else DialogPhase.AWAITING_CONFIRMATION
-        )
+        if isinstance(decision, DialogClarificationDecision):
+            expected_phase = DialogPhase.AWAITING_CLARIFICATION
+        elif isinstance(decision, DialogProposalDecision):
+            expected_phase = DialogPhase.AWAITING_CONFIRMATION
+        else:
+            expected_phase = DialogPhase.COMPLETED
         return bool(
             not self._closing
             and self.dialog is not None

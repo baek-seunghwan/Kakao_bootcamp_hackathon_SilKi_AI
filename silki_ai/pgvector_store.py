@@ -13,9 +13,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from silki_ai.contracts import MenuCandidate, SearchAttributes
+from silki_ai.contracts import MenuCandidate, SearchAttributes, Temperature
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CANONICAL_MENU_SEPARATOR = re.compile(r"[\W_]+", re.UNICODE)
 
 
 def _qualified_identifier(name: str) -> str:
@@ -35,6 +36,21 @@ def _vector_literal(vector: Sequence[float]) -> str:
     if not values or not all(math.isfinite(value) for value in values):
         raise ValueError("vector must contain finite values")
     return "[" + ",".join(format(value, ".17g") for value in values) + "]"
+
+
+def _source_available_temperatures(value: object) -> list[Temperature]:
+    """Translate the Spring source enum without leaking malformed DB values."""
+
+    normalized = str(value).strip().casefold() if value is not None else ""
+    if normalized == "ice":
+        return ["ice"]
+    if normalized == "hot":
+        return ["hot"]
+    return []
+
+
+def _canonical_menu_name(value: str) -> str:
+    return _CANONICAL_MENU_SEPARATOR.sub("", value.casefold())
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,9 +251,67 @@ class PgVectorMenuStore:
                     description=str(row[2]),
                     score=max(0.0, min(1.0, float(row[8]))),
                     matched_attributes=matched,
+                    available_temperatures=_source_available_temperatures(row[4]),
                 )
             )
         return candidates
+
+    async def find_unique_in_text(
+        self,
+        *,
+        store_id: str,
+        text: str,
+    ) -> MenuCandidate | None:
+        """Return one store-local menu whose canonical name occurs in ``text``.
+
+        The raw STT is used instead of Gemini's normalized query so a transient
+        category/query mistake cannot discard an explicitly spoken menu.  A match
+        is accepted only when exactly one available menu name occurs in the text;
+        multiple names remain ambiguous and fall back to semantic clarification.
+        Dialog validation still applies the source menu's supported temperature.
+        """
+
+        if not store_id.strip():
+            raise ValueError("store_id must not be blank")
+        canonical_text = _canonical_menu_name(text)
+        if not canonical_text:
+            return None
+        query = f"""
+            SELECT
+                m.menu_id::TEXT,
+                m.name,
+                COALESCE(m.description, ''),
+                m.category,
+                m.temperature,
+                m.sweetness,
+                m.caffeine,
+                COALESCE(m.flavor_tags, ARRAY[]::TEXT[])
+            FROM {self._menu_table} AS m
+            WHERE m.store_id::TEXT = %s
+              AND m.is_available IS TRUE
+            ORDER BY m.menu_id::TEXT
+        """
+        async with self._pool.connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(query, (store_id,))
+                rows = await cursor.fetchall()
+
+        matches = [
+            row
+            for row in rows
+            if (canonical_name := _canonical_menu_name(str(row[1])))
+            and canonical_name in canonical_text
+        ]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        return MenuCandidate(
+            menu_id=str(row[0]),
+            name=str(row[1]),
+            description=str(row[2]),
+            score=1.0,
+            available_temperatures=_source_available_temperatures(row[4]),
+        )
 
     async def current_revision(self, store_id: str) -> int | None:
         query = f"SELECT source_revision FROM {self._revision_table} WHERE store_id = %s"
