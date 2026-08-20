@@ -173,6 +173,32 @@ def test_menu_choice_can_lead_to_temperature_question_without_new_search() -> No
     assert agent.slots.search_query == "아메리카노"
 
 
+def test_visible_choice_remains_valid_after_voice_listening_opens() -> None:
+    agent = VoiceOrderDialogAgent()
+    agent.begin_turn("아메리카노")
+    question = agent.resolve(
+        result(
+            candidate("hot", "따뜻한 아메리카노"),
+            candidate("ice", "아이스 아메리카노"),
+            query="아메리카노",
+        )
+    )
+    assert isinstance(question, DialogClarificationDecision)
+    ice = next(choice for choice in question.choices if choice.value == "ice")
+    agent.listen(**correlated(question))
+
+    proposal = agent.choose(
+        **correlated(question),
+        choice_id=ice.id,
+        value=ice.value,
+        label=ice.label,
+    )
+
+    assert isinstance(proposal, DialogProposalDecision)
+    assert proposal.menu.menu_id == "ice"
+    assert proposal.attributes.temperature == "ice"
+
+
 def test_reject_replays_most_recent_clarification_and_generic_without_history() -> None:
     agent = VoiceOrderDialogAgent()
     agent.begin_turn("아메리카노")

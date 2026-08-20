@@ -76,6 +76,10 @@ class FakeSpeech:
         self.sent_frames: list[bytes] = []
 
     async def start(self) -> None:
+        if self.closed:
+            self.queue = asyncio.Queue()
+            self.partial_sent = False
+            self.closed = False
         return None
 
     async def send_audio(self, frame: bytes) -> None:
@@ -533,6 +537,15 @@ def test_dialog_v1_clarifies_choice_rejects_and_completes_on_new_cart_version() 
             # Audio received before dialog.listen must be dropped. If it opened a
             # turn, turn.started would appear before the following proposal.
             websocket.send_bytes(SPEECH)
+            websocket.send_json(
+                {
+                    "type": "dialog.listen",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": clarification["conversationId"],
+                    "dialogId": clarification["dialogId"],
+                    "revision": clarification["revision"],
+                }
+            )
             websocket.send_json(
                 {
                     "type": "dialog.choice",

@@ -397,8 +397,13 @@ class VoiceOrderDialogAgent:
         label: str,
     ) -> DialogChoiceResult:
         self._require_correlation(conversation_id, dialog_id, revision)
-        if self._phase is not DialogPhase.AWAITING_CLARIFICATION:
-            raise DialogNotReadyError("dialog.choice is only valid after clarification")
+        if self._phase not in {
+            DialogPhase.AWAITING_CLARIFICATION,
+            DialogPhase.LISTENING,
+        }:
+            raise DialogNotReadyError(
+                "dialog.choice is only valid while clarification is waiting or listening"
+            )
         action = self._current_choices.get(choice_id)
         if action is None or action.item.value != value or action.item.label != label:
             raise StaleDialogError("dialog choice does not match the current prompt")
