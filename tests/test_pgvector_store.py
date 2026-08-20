@@ -116,6 +116,68 @@ async def test_search_is_store_isolated_and_supports_non_text_source_ids() -> No
         "flavor_tags",
         "excluded_tags",
     ]
+    assert candidates[0].available_temperatures == ["ice"]
+
+
+@pytest.mark.asyncio
+async def test_unique_canonical_menu_name_is_found_inside_raw_stt() -> None:
+    pool = FakePool(
+        [
+            (
+                "americano",
+                "아메리카노",
+                "진한 커피",
+                "coffee",
+                None,
+                "medium",
+                "normal",
+                [],
+            ),
+            (
+                "cold-brew",
+                "콜드 브루",
+                "차가운 커피",
+                "coffee",
+                "ice",
+                "medium",
+                "normal",
+                [],
+            ),
+        ]
+    )
+    store = PgVectorMenuStore(pool, embedding_dimension=2)
+
+    candidate = await store.find_unique_in_text(
+        store_id="store-1",
+        text="아아메리카노 따뜻하게",
+    )
+
+    query, parameters = pool.cursor.executions[0]
+    assert "m.store_id::TEXT = %s" in query
+    assert "m.is_available IS TRUE" in query
+    assert parameters == ("store-1",)
+    assert candidate is not None
+    assert candidate.menu_id == "americano"
+    assert candidate.score == 1.0
+    assert candidate.available_temperatures == []
+
+
+@pytest.mark.asyncio
+async def test_multiple_spoken_menu_names_are_not_selected_arbitrarily() -> None:
+    pool = FakePool(
+        [
+            ("americano", "아메리카노", "", "coffee", None, None, None, []),
+            ("latte", "카페 라떼", "", "coffee", None, None, None, []),
+        ]
+    )
+    store = PgVectorMenuStore(pool, embedding_dimension=2)
+
+    candidate = await store.find_unique_in_text(
+        store_id="store-1",
+        text="아메리카노 말고 카페라떼",
+    )
+
+    assert candidate is None
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,8 @@ Spring은 `RS256`으로만 서명하고 `sub`, `storeId`, `aud`, `iss`, `iat`, `
   "type": "session.start",
   "accessToken": "<signed JWT>",
   "basedOnCartVersion": 12,
-  "cartItems": []
+  "cartItems": [],
+  "capabilities": ["dialog.v1"]
 }
 ```
 
@@ -28,7 +29,8 @@ FastAPI는 `alg=RS256`, `iss=silki-be`, 단일 `aud=ai-ws`, 서명, 필수 claim
   "type": "session.ready",
   "sessionId": "<AI 연결 UUID>",
   "orderSessionId": "<JWT sub>",
-  "storeId": "<JWT storeId>"
+  "storeId": "<JWT storeId>",
+  "capabilities": ["dialog.v1"]
 }
 ```
 
@@ -58,6 +60,72 @@ WebRTC VAD가 음성으로 판정하고 PCM16 RMS가 설정된 dBFS 임곗값 �
 `reason=transcript_stable_timeout`으로 확정합니다. 이 안전장치는 `SILKI_AI_TURN_TRANSCRIPT_STABLE_SECONDS=0`으로 끌 수 있습니다.
 지속적인 배경음 때문에 무음 구간이 생기지 않아도 기본 15초의 최대 발화 시간에 도달하면 강제로 확정합니다.
 `turn.final`을 내보내기 전에 0이 아닌 `seqId`와 `epFlag=true`로 CLOVA를 플러시합니다.
+
+## `dialog.v1` 누적 대화
+
+FE가 `session.start.capabilities`에 `"dialog.v1"`을 넣으면 AI는 기존 HTTP 경로나 장바구니 API를
+추가하지 않고 같은 WebSocket 안에서 누적 대화를 사용합니다. 메뉴 질문에는 검색 상위 후보를
+최대 2개만 넣습니다. 메뉴가 선택된 뒤 온도 답을 받으면 선택된 `menuId`를 유지하고 옵션만
+갱신하며 pgvector 메뉴 검색을 다시 실행하지 않습니다.
+
+원본 STT에 공백·문장부호 차이만 있는 실제 매장 메뉴명이 명시되면 Gemini 정제 결과보다 먼저
+그 메뉴를 사용합니다. 단, 한 발화에 서로 다른 메뉴명이 둘 이상 포함되면 임의로 고르지 않고
+명확화 흐름으로 돌아갑니다. 후보의 `availableTemperatures`에는 메뉴 소스가 고정한 `hot` 또는
+`ice`가 포함되며, 고정 온도와 반대되는 주문은 가능한 온도 하나만 다시 질문합니다.
+
+질문·제안·완료 이벤트는 모두 `conversationId`, `dialogId`, `revision`, `turnId`로 연결됩니다.
+클라이언트는 안내 TTS 재생이 끝난 뒤 같은 상관관계로 `dialog.listen`을 보내고 PCM 전송을
+재개합니다. AI는 명확화뿐 아니라 최종 제안과 장바구니 추가 완료 상태에서도 이를 허용합니다.
+
+```json
+{
+  "type": "dialog.listen",
+  "sessionId": "...",
+  "conversationId": "...",
+  "dialogId": "...",
+  "revision": 4
+}
+```
+
+최종 제안에서 `맞아`, `맞아요`, `네`, `응`, `그래`는 `accept`, `아니`, `아니요`,
+`아니야`, `다른 거`는 `reject`가 됩니다. 장바구니 추가 완료 질문에서는 `더 주문할게`,
+`응`, `네`, `추가할게`가 `continue`, `아니`, `없어`, `주문 마칠게`, `그게 다야`가
+`finish`가 됩니다. AI는 아래 이벤트만 보내며 장바구니나 화면을 직접 변경하지 않습니다.
+
+```json
+{
+  "type": "dialog.action",
+  "sessionId": "...",
+  "conversationId": "...",
+  "dialogId": "...",
+  "revision": 4,
+  "turnId": "...",
+  "action": "accept"
+}
+```
+
+FE는 이 액션을 기존 `맞아요`, `아니요`, `메뉴 더 주문하기`, `주문 마치기` 버튼 핸들러와
+각각 동일하게 처리해야 합니다. 알아듣지 못한 확인 답변은 검색하지 않고 같은 제안 또는 완료
+질문을 새 revision으로 다시 보냅니다.
+
+Spring 장바구니 반영 뒤 증가한 `cart.context`가 오면 다음 이벤트와 같은 상관관계의
+`purpose=completion` TTS를 보냅니다.
+
+```json
+{
+  "type": "dialog.completed",
+  "sessionId": "...",
+  "conversationId": "...",
+  "dialogId": "...",
+  "revision": 5,
+  "turnId": "...",
+  "text": "장바구니에 담았어요. 더 주문하시겠어요?",
+  "ttsExpected": true
+}
+```
+
+가격·판매 상태·실제 옵션 UUID 검증, 장바구니 추가, 주문 마침 화면 이동은 계속 FE와 Spring의
+기존 계약이 담당합니다.
 
 후보 응답:
 
@@ -93,8 +161,8 @@ WebRTC VAD가 음성으로 판정하고 PCM16 RMS가 설정된 dBFS 임곗값 �
 `quantity`는 발화에서 추출한 메뉴 수량이며, 명시되지 않으면 1입니다. 옵션 수량이나 샷 수가 아닙니다.
 UI는 `basedOnCartVersion`을 현재 권한 있는 버전과 비교하고, Spring 장바구니 API를 호출하기 전에 사용자에게 후보와 수량 확인을 받아야 합니다.
 
-Fish Audio가 설정된 경우 AI는 `menu.candidates`를 먼저 보낸 다음, 첫 후보에 대한 짧은
-한국어 안내를 비스트리밍으로 생성해 하나의 JSON 이벤트로 보냅니다.
+TTS 공급자가 설정된 legacy 세션에서는 AI가 `menu.candidates`를 먼저 보낸 다음, 첫 후보에
+대한 짧은 한국어 안내를 비스트리밍으로 생성해 하나의 JSON 이벤트로 보냅니다.
 
 ```json
 {
@@ -108,8 +176,9 @@ Fish Audio가 설정된 경우 AI는 `menu.candidates`를 먼저 보낸 다음, 
 ```
 
 클라이언트는 `audioBase64`를 디코딩한 Blob을 `mediaType`으로 재생합니다. TTS는 후보와 같은
-`turnId`로 연결되며, Fish Audio 시간 초과·HTTP 오류·빈 응답·용량 초과가 발생해도 후보 응답과
-WebSocket 세션은 유지됩니다. 현재는 TTS 실패 전용 WebSocket 오류를 보내지 않습니다.
+`turnId`로 연결되며, TTS 시간 초과·HTTP 오류·빈 응답·용량 초과가 발생해도 후보 응답과
+WebSocket 세션은 유지됩니다. `dialog.v1`에서는 공급자 미설정이나 실패를 상관관계가 포함된
+`tts.unavailable`로 명시합니다.
 
 장바구니 업데이트가 확정된 후에는 새로운 전체 컨텍스트를 전송합니다.
 

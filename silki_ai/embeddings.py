@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
@@ -29,8 +30,14 @@ def build_menu_search_text(menu: object) -> str:
     if isinstance(tags, str):
         tags = (tags,)
 
+    name = str(_value(menu, "name", "")).strip()
+    canonical_name = re.sub(r"[\W_]+", "", name, flags=re.UNICODE).casefold()
     fields = (
-        ("메뉴명", _value(menu, "name", "")),
+        ("메뉴명", name),
+        (
+            "검색 별칭",
+            canonical_name if canonical_name and canonical_name != name.casefold() else "",
+        ),
         ("설명", _value(menu, "description", "")),
         ("카테고리", _value(menu, "category", "")),
         ("온도", _value(menu, "temperature", "")),

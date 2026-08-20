@@ -45,7 +45,8 @@ Temperature = Literal["ice", "hot"]
 Sweetness = Literal["low", "medium", "high"]
 Caffeine = Literal["none", "low", "normal"]
 DialogCapability = Literal["dialog.v1"]
-DialogPurpose = Literal["clarification", "proposal"]
+DialogPurpose = Literal["clarification", "proposal", "completion"]
+DialogActionName = Literal["accept", "reject", "continue", "finish"]
 
 
 class ContractModel(BaseModel):
@@ -232,6 +233,14 @@ class MenuCandidate(ContractModel):
     description: str = Field(default="", max_length=2_000)
     score: float = Field(ge=0, le=1)
     matched_attributes: list[NonEmptyString] = Field(default_factory=list, max_length=30)
+    available_temperatures: list[Temperature] = Field(default_factory=list, max_length=2)
+
+    @field_validator("available_temperatures")
+    @classmethod
+    def deduplicate_available_temperatures(cls, value: list[Temperature]) -> list[Temperature]:
+        """Keep source capability metadata compact and deterministic on the wire."""
+
+        return list(dict.fromkeys(value))
 
 
 class DialogChoiceItem(ContractModel):
@@ -289,7 +298,21 @@ class DialogCompleted(ContractModel):
     conversation_id: UUID
     dialog_id: UUID
     revision: StrictInt = Field(ge=0)
-    text: NonEmptyString = "장바구니에 담았습니다."
+    turn_id: UUID
+    text: NonEmptyString = "장바구니에 담았어요. 더 주문하시겠어요?"
+    tts_expected: bool
+
+
+class DialogAction(ContractModel):
+    """A spoken decision that the FE maps to its existing button handler."""
+
+    type: Literal["dialog.action"] = "dialog.action"
+    session_id: UUID
+    conversation_id: UUID
+    dialog_id: UUID
+    revision: StrictInt = Field(ge=0)
+    turn_id: UUID
+    action: DialogActionName
 
 
 class MenuCandidates(ContractModel):
@@ -363,6 +386,7 @@ ServerMessage: TypeAlias = Annotated[
     | DialogClarification
     | DialogProposal
     | DialogCompleted
+    | DialogAction
     | TtsAudio
     | TtsUnavailable
     | ErrorMessage,

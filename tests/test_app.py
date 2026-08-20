@@ -175,6 +175,10 @@ class FakeRecommendationService:
 
 
 class AmericanoSpeech(FakeSpeech):
+    def __init__(self) -> None:
+        super().__init__()
+        self.text = "아메리카노"
+
     async def send_audio(self, frame: bytes) -> None:
         self.sent_frames.append(frame)
         if any(frame) and not self.partial_sent:
@@ -182,7 +186,7 @@ class AmericanoSpeech(FakeSpeech):
             await self.queue.put(
                 ClovaEvent(
                     kind=ClovaEventKind.PARTIAL,
-                    text="아메리카노",
+                    text=self.text,
                     position=0,
                     confidence=0.9,
                     epd_type="gap",
@@ -193,7 +197,7 @@ class AmericanoSpeech(FakeSpeech):
         assert timeout_seconds == 0.2
         return ClovaEvent(
             kind=ClovaEventKind.FLUSHED,
-            text="아메리카노",
+            text=self.text,
             seq_id=1,
             endpoint=True,
             is_final=True,
@@ -201,9 +205,13 @@ class AmericanoSpeech(FakeSpeech):
 
 
 class DialogRecommendationService:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
     async def recommend(self, *, store_id: str, transcript: str) -> RecommendationResult:
         assert store_id == "store-1"
         assert "아메리카노" in transcript
+        self.calls.append(transcript)
         return RecommendationResult(
             search_query="아메리카노",
             quantity=1,
@@ -561,11 +569,23 @@ def test_dialog_v1_clarifies_choice_rejects_and_completes_on_new_cart_version() 
             proposal, seen = _receive_until(websocket, "dialog.proposal")
             assert "turn.started" not in {event["type"] for event in seen}
             assert proposal["menu"]["menuId"] == "ice"
-            assert proposal["resolvedOptions"] == [
-                {"groupCode": "TEMPERATURE", "valueCode": "ICE"}
-            ]
+            assert proposal["resolvedOptions"] == [{"groupCode": "TEMPERATURE", "valueCode": "ICE"}]
             _receive_until(websocket, "tts.unavailable")
 
+            # If the visible reject button wins after voice input has already
+            # started, the superseded CLOVA turn must be discarded without a
+            # late turn.final leaking into the replayed clarification.
+            websocket.send_json(
+                {
+                    "type": "dialog.listen",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": proposal["conversationId"],
+                    "dialogId": proposal["dialogId"],
+                    "revision": proposal["revision"],
+                }
+            )
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
             websocket.send_json(
                 {
                     "type": "dialog.reject",
@@ -575,7 +595,8 @@ def test_dialog_v1_clarifies_choice_rejects_and_completes_on_new_cart_version() 
                     "revision": proposal["revision"],
                 }
             )
-            replay, _ = _receive_until(websocket, "dialog.clarification")
+            replay, seen = _receive_until(websocket, "dialog.clarification")
+            assert "turn.final" not in {event["type"] for event in seen}
             assert replay["missingSlot"] == "temperature"
             assert replay["dialogId"] != clarification["dialogId"]
             _receive_until(websocket, "tts.unavailable")
@@ -605,6 +626,20 @@ def test_dialog_v1_clarifies_choice_rejects_and_completes_on_new_cart_version() 
                     "cartItems": [],
                 }
             )
+            # The authoritative cart update may also win while confirmation
+            # voice input is active. It completes the proposal and discards the
+            # in-progress turn rather than finalizing it into a follow-up.
+            websocket.send_json(
+                {
+                    "type": "dialog.listen",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": second_proposal["conversationId"],
+                    "dialogId": second_proposal["dialogId"],
+                    "revision": second_proposal["revision"],
+                }
+            )
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
             websocket.send_json(
                 {
                     "type": "cart.context",
@@ -613,9 +648,17 @@ def test_dialog_v1_clarifies_choice_rejects_and_completes_on_new_cart_version() 
                     "cartItems": [{"menuId": "ice", "quantity": 1, "optionIds": []}],
                 }
             )
-            completed, _ = _receive_until(websocket, "dialog.completed")
+            completed, seen = _receive_until(websocket, "dialog.completed")
+            assert "turn.final" not in {event["type"] for event in seen}
             assert completed["conversationId"] == second_proposal["conversationId"]
             assert completed["dialogId"] == second_proposal["dialogId"]
+            assert completed["text"] == "장바구니에 담았어요. 더 주문하시겠어요?"
+            assert completed["turnId"] == second_proposal["turnId"]
+            assert completed["ttsExpected"] is False
+            completion_unavailable, _ = _receive_until(websocket, "tts.unavailable")
+            assert completion_unavailable["purpose"] == "completion"
+            assert completion_unavailable["dialogId"] == completed["dialogId"]
+            assert completion_unavailable["revision"] == completed["revision"]
 
             websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
 
@@ -649,6 +692,135 @@ def test_dialog_v1_tts_audio_keeps_prompt_correlation() -> None:
             assert tts["revision"] == clarification["revision"]
             assert tts["purpose"] == "clarification"
             assert base64.b64decode(tts["audioBase64"]) == b"ID3-fake-audio"
+
+            choice = clarification["choices"][0]
+            websocket.send_json(
+                {
+                    "type": "dialog.choice",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": clarification["conversationId"],
+                    "dialogId": clarification["dialogId"],
+                    "revision": clarification["revision"],
+                    "choiceId": choice["id"],
+                    "value": choice["value"],
+                    "label": choice["label"],
+                }
+            )
+            proposal, _ = _receive_until(websocket, "dialog.proposal")
+            _receive_until(websocket, "tts.audio")
+            websocket.send_json(
+                {
+                    "type": "cart.context",
+                    "sessionId": ready["sessionId"],
+                    "basedOnCartVersion": 1,
+                    "cartItems": [
+                        {
+                            "menuId": proposal["menu"]["menuId"],
+                            "quantity": proposal["quantity"],
+                            "optionIds": [],
+                        }
+                    ],
+                }
+            )
+            completed, _ = _receive_until(websocket, "dialog.completed")
+            completion_tts, _ = _receive_until(websocket, "tts.audio")
+
+            assert completed["ttsExpected"] is True
+            assert completion_tts["purpose"] == "completion"
+            assert completion_tts["text"] == "장바구니에 담았어요. 더 주문하시겠어요?"
+            assert completion_tts["dialogId"] == completed["dialogId"]
+            assert completion_tts["revision"] == completed["revision"]
+            assert container.tts_client.texts[-1] == completion_tts["text"]
+
+            websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
+
+
+def test_dialog_v1_voice_temperature_confirmation_and_finish_actions() -> None:
+    container = DialogContainer()
+    app = create_app(settings=container.settings, container=container)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ai/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.start",
+                    "accessToken": "valid-token",
+                    "basedOnCartVersion": 0,
+                    "cartItems": [],
+                    "capabilities": ["dialog.v1"],
+                }
+            )
+            ready = websocket.receive_json()
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            clarification, _ = _receive_until(websocket, "dialog.clarification")
+            _receive_until(websocket, "tts.unavailable")
+
+            websocket.send_json(
+                {
+                    "type": "dialog.listen",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": clarification["conversationId"],
+                    "dialogId": clarification["dialogId"],
+                    "revision": clarification["revision"],
+                }
+            )
+            container.speech.text = "차갑게"
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            proposal, _ = _receive_until(websocket, "dialog.proposal")
+            _receive_until(websocket, "tts.unavailable")
+
+            assert proposal["menu"]["menuId"] == "ice"
+            assert proposal["resolvedOptions"] == [{"groupCode": "TEMPERATURE", "valueCode": "ICE"}]
+            assert container.recommendation_service.calls == ["아메리카노"]
+
+            websocket.send_json(
+                {
+                    "type": "dialog.listen",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": proposal["conversationId"],
+                    "dialogId": proposal["dialogId"],
+                    "revision": proposal["revision"],
+                }
+            )
+            container.speech.text = "네"
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            accept, _ = _receive_until(websocket, "dialog.action")
+            assert accept["action"] == "accept"
+            assert accept["dialogId"] == proposal["dialogId"]
+
+            websocket.send_json(
+                {
+                    "type": "cart.context",
+                    "sessionId": ready["sessionId"],
+                    "basedOnCartVersion": 1,
+                    "cartItems": [{"menuId": "ice", "quantity": 1, "optionIds": []}],
+                }
+            )
+            completed, _ = _receive_until(websocket, "dialog.completed")
+            _receive_until(websocket, "tts.unavailable")
+
+            websocket.send_json(
+                {
+                    "type": "dialog.listen",
+                    "sessionId": ready["sessionId"],
+                    "conversationId": completed["conversationId"],
+                    "dialogId": completed["dialogId"],
+                    "revision": completed["revision"],
+                }
+            )
+            container.speech.text = "주문 마칠게"
+            websocket.send_bytes(SPEECH)
+            _receive_until(websocket, "turn.started")
+            websocket.send_bytes(SILENCE * 75)
+            finish, _ = _receive_until(websocket, "dialog.action")
+            assert finish["action"] == "finish"
+            assert finish["dialogId"] == completed["dialogId"]
 
             websocket.send_json({"type": "session.end", "sessionId": ready["sessionId"]})
 
