@@ -318,6 +318,15 @@ class VoiceSession:
                 self._preroll.clear()
                 return
             if isinstance(message, DialogChoice):
+                if self.dialog.phase is DialogPhase.LISTENING:
+                    # A visible choice remains valid after automatic voice input
+                    # opens. Prefer the explicit button selection and discard
+                    # any partial/noise-only audio from that listening window.
+                    self.turns.reset()
+                    self._audio_buffer.clear()
+                    self._preroll.clear()
+                    self._turn_versions.clear()
+                    await self._replace_speech_client()
                 outcome = self.dialog.choose(
                     conversation_id=message.conversation_id,
                     dialog_id=message.dialog_id,
@@ -356,6 +365,29 @@ class VoiceSession:
                 retryable=True,
                 turn_id=self._dialog_turn_id,
             )
+
+    async def _replace_speech_client(self) -> None:
+        """Start a clean CLOVA stream for the next independently bounded turn.
+
+        CLOVA may accept PCM after an epFlag flush without publishing another
+        transcript on the same gRPC stream. Reopening only the provider stream
+        keeps the authenticated browser WebSocket and dialog state intact.
+        """
+
+        listener = self._speech_listener
+        self._speech_listener = None
+        if listener is not None:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+        await self.speech.close()
+        self.speech = self.container.create_speech_client()
+        await self.speech.start()
+        self._speech_turns.clear()
+        self._preroll.clear()
+        self._speech_listener = asyncio.create_task(
+            self._consume_speech_events(),
+            name=f"clova-{self.session_id}",
+        )
 
     async def _turn_started(self, event: TurnEvent) -> None:
         self._turn_versions[event.turn_id] = self.based_on_cart_version
@@ -457,6 +489,15 @@ class VoiceSession:
                 await self.websocket.close(code=1011)
             return
 
+        dialog_based_on_version: int | None = None
+        if self.dialog is not None:
+            dialog_based_on_version = self._turn_versions.pop(
+                turn_id,
+                self.based_on_cart_version,
+            )
+            if event.reason != "session_end" and not self._closing:
+                await self._replace_speech_client()
+
         if text and not self._closing:
             if self.dialog is None:
                 task = asyncio.create_task(
@@ -465,8 +506,10 @@ class VoiceSession:
                 self._search_tasks.add(task)
                 task.add_done_callback(self._search_tasks.discard)
             else:
-                based_on_version = self._turn_versions.pop(
-                    turn_id, self.based_on_cart_version
+                based_on_version = (
+                    dialog_based_on_version
+                    if dialog_based_on_version is not None
+                    else self.based_on_cart_version
                 )
                 try:
                     request = self.dialog.begin_turn(text)
